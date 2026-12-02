@@ -1,0 +1,9 @@
+#pragma once
+// [cz-recomp] 2026-11-26: see <cstdint> here. Declared only: the game code holds pointers to vectors (VU1Interpreter's
+// packet capture, a diagnostic) and never uses one.
+namespace std {
+template <class T>
+class allocator;
+template <class T, class Alloc = allocator<T>>
+class vector;
+}  // namespace std

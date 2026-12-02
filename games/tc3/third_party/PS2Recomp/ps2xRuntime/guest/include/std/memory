@@ -1,0 +1,2 @@
+#pragma once
+// [cz-recomp] 2026-11-26: see <cstdint> here. Nothing: only the diagnostics left out of the game code build used it.

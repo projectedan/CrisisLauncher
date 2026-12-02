@@ -1,0 +1,5 @@
+// The game's program icon (game.ico: the Crisis Launcher's icon in this game's launcher colour, drawn by the
+// launcher's tools\icon.py, design TC3-2). Named GLFW_ICON: the window library takes the icon of that name for the
+// window and the taskbar, and Explorer shows the exe's first icon. The build does not see game.ico change: save
+// this file again after replacing it.
+GLFW_ICON ICON "game.ico"

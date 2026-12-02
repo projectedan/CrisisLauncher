@@ -1,0 +1,382 @@
+diff --git a/pcsx2/GS/GSState.cpp b/pcsx2/GS/GSState.cpp
+index 5886f69e4..3608bb0bc 100644
+--- a/pcsx2/GS/GSState.cpp
++++ b/pcsx2/GS/GSState.cpp
+@@ -18,6 +18,73 @@
+ #include <sstream>
+ #include <iomanip>
+ #include <bit>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++// [tc3] 2026-11-29, RRV_PCSX2_GS_COPYLOG=1: a field whose draws make more than RRV_PCSX2_GS_COPYLOG_COPIES texture copies
++// (default 20; a healthy Time Crisis 3 field makes 3 to 8) or more than RRV_PCSX2_GS_COPYLOG_PASSES render passes
++// (default 60) is written to the log afterwards, draw by draw: each draw that made a copy or a pass, its registers and
++// what the hardware renderer used as its texture and targets (g_rrv_draw_note, set in GSRendererHW::Draw). Copies and
++// passes outside draws (the field's presentation) are given as "outside draws". At most one field each 2 s and 60 in a
++// run. Each draw costs a few stored numbers; text is made only for a draw that made a copy or a pass.
++int g_rrv_draw_note[20] = {};
++namespace
++{
++	struct RrvCopyLog
++	{
++		bool on = false;
++		double copies_limit = 20.0, passes_limit = 60.0;
++		int field = -1, logged = 0, last_logged_field = -1000;
++		double field_copies0 = 0.0, field_passes0 = 0.0;
++		std::vector<std::string> lines;
++		RrvCopyLog()
++		{
++			const char* v = std::getenv("RRV_PCSX2_GS_COPYLOG");
++			on = v && v[0] == '1';
++			if (const char* c = std::getenv("RRV_PCSX2_GS_COPYLOG_COPIES")) copies_limit = std::atof(c);
++			if (const char* p = std::getenv("RRV_PCSX2_GS_COPYLOG_PASSES")) passes_limit = std::atof(p);
++			if (on)
++				std::fprintf(stderr, "[gs-copylog] on: a field over %.0f texture copies or %.0f render passes is logged draw by draw\n", copies_limit, passes_limit);
++		}
++		// Called before each draw: closes the field that ended, if any.
++		void FieldCheck()
++		{
++			const int now = g_perfmon.GetFrame();
++			if (now == field)
++				return;
++			const double copies = g_perfmon.GetCounter(GSPerfMon::TextureCopies), passes = g_perfmon.GetCounter(GSPerfMon::RenderPasses);
++			if (field >= 0)
++			{
++				const double c = copies - field_copies0, p = passes - field_passes0;
++				if ((c > copies_limit || p > passes_limit) && field - last_logged_field >= 120 && logged < 60)
++				{
++					++logged;
++					last_logged_field = field;
++					double dc = 0.0, dp = 0.0;
++					for (const std::string& l : lines)
++					{
++						double a = 0.0, b = 0.0;
++						if (std::sscanf(l.c_str(), "%*s copies %lf passes %lf", &a, &b) == 2) { dc += a; dp += b; }
++					}
++					std::fprintf(stderr, "[gs-copylog] unix_ms %lld field %d: %.0f texture copies, %.0f render passes (%zu draws; outside draws %.0f copies, %.0f passes)\n",
++						static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count()), field, c, p, lines.size(), c - dc, p - dp);
++					for (const std::string& l : lines)
++						std::fprintf(stderr, "[gs-copylog]   %s\n", l.c_str());
++					std::fflush(stderr);
++				}
++			}
++			field = now;
++			field_copies0 = copies;
++			field_passes0 = passes;
++			lines.clear();
++		}
++	};
++	RrvCopyLog& CopyLog() { static RrvCopyLog l; return l; }
++}
+ 
+ u64 GSState::s_n = 0;
+ u64 GSState::s_last_transfer_draw_n = 0;
+@@ -2665,8 +2732,48 @@ void GSState::FlushPrim()
+ 				DumpTransferImages();
+ 		}
+ 
++		RrvCopyLog& rrv_log = CopyLog();
++		double rrv_copies = 0.0, rrv_passes = 0.0;
++		if (rrv_log.on)
++		{
++			rrv_log.FieldCheck();
++			rrv_copies = g_perfmon.GetCounter(GSPerfMon::TextureCopies);
++			rrv_passes = g_perfmon.GetCounter(GSPerfMon::RenderPasses);
++			g_rrv_draw_note[0] = 0;
++		}
+ 		if (!skip_draw)
+ 			Draw();
++		if (rrv_log.on)
++		{
++			const double c = g_perfmon.GetCounter(GSPerfMon::TextureCopies) - rrv_copies, p = g_perfmon.GetCounter(GSPerfMon::RenderPasses) - rrv_passes;
++			if ((c > 0.0 || p > 0.0) && rrv_log.lines.size() < 2000)
++			{
++				const GSDrawingContext& cx = *m_context;
++				char line[640];
++				std::snprintf(line, sizeof(line),
++					"draw%llu copies %.0f passes %.0f | prim %u tme %u abe %u verts %u | TEX0 %x/%u/%x cbp %x | FRAME %x/%u/%x msk %08x | ZBUF %x/%x zmsk %u ztst %u | %s",
++					static_cast<unsigned long long>(s_n), c, p, static_cast<unsigned>(PRIM->PRIM), static_cast<unsigned>(PRIM->TME), static_cast<unsigned>(PRIM->ABE),
++					static_cast<unsigned>(m_index->tail), static_cast<unsigned>(cx.TEX0.TBP0), static_cast<unsigned>(cx.TEX0.TBW), static_cast<unsigned>(cx.TEX0.PSM),
++					static_cast<unsigned>(cx.TEX0.CBP), static_cast<unsigned>(cx.FRAME.Block()), static_cast<unsigned>(cx.FRAME.FBW), static_cast<unsigned>(cx.FRAME.PSM),
++					static_cast<unsigned>(cx.FRAME.FBMSK), static_cast<unsigned>(cx.ZBUF.Block()), static_cast<unsigned>(cx.ZBUF.PSM), static_cast<unsigned>(cx.ZBUF.ZMSK),
++					static_cast<unsigned>(cx.TEST.ZTST), "");
++				if (g_rrv_draw_note[0])
++				{
++					const int* n = g_rrv_draw_note;
++					char srcd[96] = "none", note[240];
++					if (n[1] == 1 || n[1] == 2)
++						std::snprintf(srcd, sizeof(srcd), "tgt %s %x/%d/%x valid %dx%d%s%s", n[1] == 2 ? "depth" : "rt", n[2], n[3], n[4], n[5], n[6], (n[7] & 1) ? " =rt" : "", (n[7] & 2) ? " =ds" : "");
++					else if (n[1] == 3)
++						std::snprintf(srcd, sizeof(srcd), "gs-memory");
++					std::snprintf(note, sizeof(note), "src %s | rt %x/%dx%d | ds %x/%dx%d | tempz %d chshuffle %d texshuffle %d", srcd, n[8], n[9], n[10], n[11], n[12], n[13],
++						n[14] & 1, (n[14] >> 1) & 1, (n[14] >> 2) & 1);
++					std::strncat(line, note, sizeof(line) - std::strlen(line) - 1);
++				}
++				else
++					std::strncat(line, skip_draw ? "skipped" : "-", sizeof(line) - std::strlen(line) - 1);
++				rrv_log.lines.emplace_back(line);
++			}
++		}
+ 
+ 		g_perfmon.Put(GSPerfMon::Draw, 1);
+ 		g_perfmon.Put(GSPerfMon::Prim, idx_buff.tail / GSUtil::GetVertexCount(PRIM->PRIM));
+diff --git a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+index da3bca82d..eaf24370b 100644
+--- a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
++++ b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+@@ -11,6 +11,15 @@
+ #include "common/BitUtils.h"
+ #include "common/StringUtil.h"
+ #include <bit>
++#include <cstdlib>
++
++// [tc3] 2026-11-29: RRV_PCSX2_GS_TEMPZ_READ=1 turns on two corrections to the temporary Z used when a frame is drawn
++// inside another target (see the two places that call this). Off by default: nothing changes for anyone else.
++static bool RrvTempZFix()
++{
++	static const bool on = [] { const char* v = std::getenv("RRV_PCSX2_GS_TEMPZ_READ"); return v && v[0] == '1'; }();
++	return on;
++}
+ 
+ using PS_ATST  = GSShader::PS_ATST;
+ using PS_AFAIL = GSShader::PS_AFAIL;
+@@ -4465,7 +4485,32 @@ void GSRendererHW::Draw()
+ 					m_temp_z_full_copy = false;
+ 					m_using_temp_z = false;
+ 				}
+-				else if (!m_r.rintersect(z_address_info.rect_since).rempty() && m_cached_ctx.TEST.ZTST > ZTST_ALWAYS)
++				// [tc3] 2026-11-29, RRV_PCSX2_GS_TEMPZ_READ=1: depth written to the real Z since the temporary Z was made
++				// (rect_since, in Z coordinates) is carried into the temporary Z, which is in the target's coordinates:
++				// a point of the frame is at (z offset + p) in the one and at (rt offset + p) in the other. The code
++				// below compares m_r (target coordinates) with rect_since (Z coordinates) and writes at the Z offset,
++				// which only works when the two offsets are equal. Time Crisis 3's scope draws its hole as a depth-only
++				// circle (no colour target, so it goes to the real Z); on the field at rt offset 224 lines the circle
++				// never reached the temporary Z and the grey layer covered the hole. Needs proper testing elsewhere.
++				else if (RrvTempZFix() && !z_address_info.rect_since.rempty() && m_cached_ctx.TEST.ZTST > ZTST_ALWAYS &&
++				         !(m_r + GSVector4i(old_z_horizontal_offset - (z_address_info.rt_offset % std::max(static_cast<int>(rt->m_TEX0.TBW), 1)) * frame_psm.pgs.x,
++				                            old_z_vertical_offset - (z_address_info.rt_offset / std::max(static_cast<int>(rt->m_TEX0.TBW), 1)) * frame_psm.pgs.y).xyxy())
++				              .rintersect(z_address_info.rect_since).rempty())
++				{
++					GSTexture* const temp = g_texture_cache->GetTemporaryZ();
++					const int dx = (z_address_info.rt_offset % std::max(static_cast<int>(rt->m_TEX0.TBW), 1)) * frame_psm.pgs.x - old_z_horizontal_offset;
++					const int dy = (z_address_info.rt_offset / std::max(static_cast<int>(rt->m_TEX0.TBW), 1)) * frame_psm.pgs.y - old_z_vertical_offset;
++					const GSVector4i rs = z_address_info.rect_since;
++					const float one = 1.0f / ds->m_scale;
++					GSVector4 sRect = GSVector4(rs.x / static_cast<float>(ds->m_unscaled_size.x), rs.y / static_cast<float>(ds->m_unscaled_size.y), (rs.z + one) / static_cast<float>(ds->m_unscaled_size.x), (rs.w + one) / static_cast<float>(ds->m_unscaled_size.y));
++					GSVector4 dRect = GSVector4((rs.x + dx) * ds->m_scale, (rs.y + dy) * ds->m_scale, (rs.z + dx + one) * ds->m_scale, (rs.w + dy + one) * ds->m_scale);
++					sRect = sRect.min(GSVector4(1.0f));
++					dRect = dRect.min(GSVector4(static_cast<float>(temp->GetWidth()), static_cast<float>(temp->GetHeight())).xyxy());
++					g_gs_device->StretchRectAuto(ds->m_texture, sRect, temp, dRect, Nearest);
++					z_address_info.rect_since = GSVector4i::zero();
++					g_texture_cache->SetTemporaryZInfo(z_address_info);
++				}
++				else if (!RrvTempZFix() && !m_r.rintersect(z_address_info.rect_since).rempty() && m_cached_ctx.TEST.ZTST > ZTST_ALWAYS)
+ 				{
+ 					GL_CACHE("HW: RT in RT Updating Z copy on draw %lld z_offset %d", s_n, z_address_info.offset);
+ 					GSVector4 sRect = GSVector4(z_address_info.rect_since.x / static_cast<float>(ds->m_unscaled_size.x), z_address_info.rect_since.y / static_cast<float>(ds->m_unscaled_size.y), (z_address_info.rect_since.z + (1.0f / ds->m_scale)) / static_cast<float>(ds->m_unscaled_size.x), (z_address_info.rect_since.w + (1.0f / ds->m_scale)) / static_cast<float>(ds->m_unscaled_size.y));
+@@ -4480,6 +4525,32 @@ void GSRendererHW::Draw()
+ 				}
+ 			}
+ 
++			// [tc3] 2026-11-29, RRV_PCSX2_GS_TEMPZ_READ=1: this draw reads the depth buffer as a texture (a shared source
++			// of ds) while the depth written since the temporary Z was made is still only in the temporary Z, because
++			// the copy back waits for a change of context. Time Crisis 3's night haze does exactly that with "texture
++			// inside RT" on: both fields are one double-height target, the second field's scene goes to the temporary Z,
++			// and the haze then read the depth of the field before (every other field washed grey). Copy it back first.
++			// Needs proper testing outside Time Crisis 3.
++			{
++				if (RrvTempZFix() && m_using_temp_z && m_temp_z_full_copy && g_texture_cache->GetTemporaryZ() != nullptr && src && src->m_from_target == ds)
++				{
++					const GSTextureCache::TempZAddress info = g_texture_cache->GetTemporaryZInfo();
++					if (info.ZBP == ds->m_TEX0.TBP0)
++					{
++						GSTexture* const temp = g_texture_cache->GetTemporaryZ();
++						const int rt_bw = std::max(static_cast<int>(rt->m_TEX0.TBW), 1), ds_bw = std::max(static_cast<int>(ds->m_TEX0.TBW), 1);
++						const int rt_v = (info.rt_offset / rt_bw) * frame_psm.pgs.y, rt_h = (info.rt_offset % rt_bw) * frame_psm.pgs.x;
++						const int z_v = (info.offset / ds_bw) * GSLocalMemory::m_psm[m_cached_ctx.ZBUF.PSM].pgs.y, z_h = (info.offset % ds_bw) * GSLocalMemory::m_psm[m_cached_ctx.ZBUF.PSM].pgs.x;
++						const float one = 1.0f / ds->m_scale;
++						const GSVector4 dRect = GSVector4((ds->m_valid.x + z_h) * ds->m_scale, (ds->m_valid.y + z_v) * ds->m_scale, (ds->m_valid.z + z_h + one) * ds->m_scale, (ds->m_valid.w + z_v + one) * ds->m_scale);
++						const GSVector4 sRect = GSVector4(((ds->m_valid.x + rt_h) * ds->m_scale) / static_cast<float>(temp->GetWidth()), ((ds->m_valid.y + rt_v) * ds->m_scale) / static_cast<float>(temp->GetHeight()),
++							((ds->m_valid.z + rt_h + one) * ds->m_scale) / static_cast<float>(temp->GetWidth()), ((ds->m_valid.w + rt_v + one) * ds->m_scale) / static_cast<float>(temp->GetHeight()));
++						g_gs_device->StretchRectAuto(temp, sRect, ds->m_texture, dRect, Nearest);
++						m_temp_z_full_copy = false;
++					}
++				}
++			}
++
+ 			if (g_texture_cache->GetTemporaryZ() == nullptr && (m_cached_ctx.ZBUF.Block() - ds->m_TEX0.TBP0) != (m_cached_ctx.FRAME.Block() - rt->m_TEX0.TBP0))
+ 			{
+ 				ds->Update(); // We need to update any dirty bits of Z before the copy
+@@ -4535,6 +4606,25 @@ void GSRendererHW::Draw()
+ 			}
+ 		}
+ 
++		static const bool rrv_copylog = [] { const char* v = std::getenv("RRV_PCSX2_GS_COPYLOG"); return v && v[0] == '1'; }();
++		if (rrv_copylog)
++		{
++			// [tc3] RRV_PCSX2_GS_COPYLOG: what this draw used, as plain numbers; GSState::Flush turns them into text only
++			// for a draw that made a texture copy or a render pass.
++			extern int g_rrv_draw_note[20];
++			int* n = g_rrv_draw_note;
++			n[0] = 1;
++			n[1] = src ? (src->m_from_target ? (src->m_from_target->m_type == GSTextureCache::DepthStencil ? 2 : 1) : 3) : 0;   // 0 none, 1 rt, 2 depth, 3 GS memory
++			if (src && src->m_from_target)
++			{
++				const GSTextureCache::Target* t = src->m_from_target;
++				n[2] = t->m_TEX0.TBP0; n[3] = t->m_TEX0.TBW; n[4] = t->m_TEX0.PSM; n[5] = t->m_valid.z; n[6] = t->m_valid.w;
++				n[7] = (t == rt ? 1 : 0) | (t == ds ? 2 : 0);
++			}
++			n[8] = rt ? static_cast<int>(rt->m_TEX0.TBP0) : -1; n[9] = rt ? rt->m_unscaled_size.x : 0; n[10] = rt ? rt->m_unscaled_size.y : 0;
++			n[11] = ds ? static_cast<int>(ds->m_TEX0.TBP0) : -1; n[12] = ds ? ds->m_unscaled_size.x : 0; n[13] = ds ? ds->m_unscaled_size.y : 0;
++			n[14] = (m_using_temp_z ? 1 : 0) | (m_channel_shuffle ? 2 : 0) | (m_texture_shuffle ? 4 : 0);
++		}
+ 		if (src && src->m_from_target && src->m_target_direct && src->m_from_target == rt)
+ 		{
+ 			src->m_texture = rt->m_texture;
+@@ -6909,9 +6999,16 @@ __ri u32 GSRendererHW::EmulateChannelShuffle(GSTextureCache::Target* src, bool t
+ 	// the rendered size of the framebuffer
+ 
+ 	const GSLocalMemory::psm_t frame_psm = GSLocalMemory::m_psm[m_context->FRAME.PSM];
+-	m_full_screen_shuffle = (m_r.height() > frame_psm.pgs.y) || (m_r.width() > frame_psm.pgs.x) || GSConfig.UserHacks_TextureInsideRt == GSTextureInRtMode::Disabled;
++	// [tc3] 2026-11-29, RRV_PCSX2_GS_TEMPZ_READ=1 (rrv_depth_tiles): 8-bit tiles that read a 32-bit DEPTH target are
++	// shuffled draw by draw, as with "texture inside RT" on, also when that setting is off. Time Crisis 3's haze reads
++	// its Z24 buffer two draws a tile, one channel each (green, then red); the setting-off shortcut (one full-screen
++	// draw of the first draw's channel, the rest skipped) gave a checkerboard in the sniper scope, and drawing the
++	// tiles without any shuffle gave no haze at all. Needs proper testing elsewhere.
++	const bool rrv_depth_tiles = RrvTempZFix() && src && src->m_type == GSTextureCache::DepthStencil && src->m_32_bits_fmt;
++	const bool rrv_inside_rt_off = GSConfig.UserHacks_TextureInsideRt == GSTextureInRtMode::Disabled && !rrv_depth_tiles;
++	m_full_screen_shuffle = (m_r.height() > frame_psm.pgs.y) || (m_r.width() > frame_psm.pgs.x) || rrv_inside_rt_off;
+ 	m_channel_shuffle_src_valid = src->m_valid;
+-	if (GSConfig.UserHacks_TextureInsideRt == GSTextureInRtMode::Disabled || ((src->m_TEX0.TBW == rt->m_TEX0.TBW) && (!m_in_target_draw && IsPageCopy())) || m_conf.ps.urban_chaos_hle || m_conf.ps.tales_of_abyss_hle)
++	if (rrv_inside_rt_off || ((src->m_TEX0.TBW == rt->m_TEX0.TBW) && (!m_in_target_draw && IsPageCopy())) || m_conf.ps.urban_chaos_hle || m_conf.ps.tales_of_abyss_hle)
+ 	{
+ 		GSVertex* s = &m_vertex->buff[0];
+ 		s[0].XYZ.X = static_cast<u16>(m_context->XYOFFSET.OFX + 0);
+diff --git a/pcsx2/GS/Renderers/HW/GSTextureCache.cpp b/pcsx2/GS/Renderers/HW/GSTextureCache.cpp
+index 6f1c77ced..9056ac258 100644
+--- a/pcsx2/GS/Renderers/HW/GSTextureCache.cpp
++++ b/pcsx2/GS/Renderers/HW/GSTextureCache.cpp
+@@ -1176,6 +1176,48 @@ __ri static GSTextureCache::Source* FindSourceInMap(const GIFRegTEX0& TEX0, cons
+ 		return nullptr;
+ }
+ 
++// [tc3] 2026-11-29, RRV_PCSX2_GS_TEMPZ_READ=1: the three corrections for a depth buffer read as a texture (Time Crisis
++// 3's night haze). Off by default: nothing changes for anyone else. Needs proper testing outside Time Crisis 3.
++static bool RrvDepthReadFix()
++{
++	static const bool on = [] { const char* v = std::getenv("RRV_PCSX2_GS_TEMPZ_READ"); return v && v[0] == '1'; }();
++	return on;
++}
++
++// Whether a depth target can be read as a texture over (bp, bw, psm, r). Stock rule: only with nothing dirty at all.
++// With the switch: also when what is dirty lies outside the blocks being read. In Time Crisis 3 with "texture inside
++// RT" on, the depth target is taken to be twice its real height, the palette written just behind the real depth
++// buffer marks it dirty, and on every other field the haze was refused the depth target and read blank memory.
++// Whether block bp lies in the depth buffer as the frame being drawn uses it: the target is the one at the current
++// ZBUF, and bp is no further than that buffer reaches for the current frame width and scissor height. A depth
++// target's own end (m_end_block) is not used: with "texture inside RT" on it can be taken for twice its real height
++// (Time Crisis 3: 448 lines for a 224-line field), and the game's ordinary textures stored behind the real depth
++// buffer then counted as "inside" it: in two-player play they lost their memory sources, were read from the depth
++// target and every draw made a texture copy (2026-11-29: about 600 copies a field, 30 ms a field, flicker).
++static bool RrvInsideLiveZ(const GSTextureCache::Target* t, u32 bp)
++{
++	const GSDrawingContext* ctx = g_gs_renderer ? g_gs_renderer->m_context : nullptr;
++	if (!ctx || t->m_TEX0.TBP0 != ctx->ZBUF.Block() || bp < t->m_TEX0.TBP0)
++		return false;
++	const GSVector4i area(0, 0, std::max<int>(1, static_cast<int>(ctx->FRAME.FBW)) * 64, static_cast<int>(ctx->SCISSOR.SCAY1) + 1);
++	return bp <= GSLocalMemory::GetUnwrappedEndBlockAddress(ctx->ZBUF.Block(), ctx->FRAME.FBW, ctx->ZBUF.PSM, area);
++}
++
++static bool RrvDepthReadable(GSTextureCache::Target* t, u32 bp, u32 bw, u32 psm, const GSVector4i& r)
++{
++	if (t->m_dirty.empty())
++		return true;
++	if (!RrvDepthReadFix() || !RrvInsideLiveZ(t, bp))
++		return false;
++	const GSVector4i dirty = t->m_dirty.GetTotalRect(t->m_TEX0, t->m_unscaled_size);
++	if (dirty.rempty())
++		return true;
++	const u32 dirty_start = GSLocalMemory::GetStartBlockAddress(t->m_TEX0.TBP0, t->m_TEX0.TBW, t->m_TEX0.PSM, dirty);
++	const u32 dirty_end = GSLocalMemory::GetUnwrappedEndBlockAddress(t->m_TEX0.TBP0, t->m_TEX0.TBW, t->m_TEX0.PSM, dirty);
++	const u32 read_end = GSLocalMemory::GetUnwrappedEndBlockAddress(bp, bw, psm, r);
++	return !(bp <= dirty_end && read_end >= dirty_start);
++}
++
+ GSTextureCache::Source* GSTextureCache::LookupDepthSource(const bool is_depth, const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, const GSVector4i& r, const bool possible_shuffle, const bool linear, const GIFRegFRAME& frame, bool req_color, bool req_alpha, bool palette)
+ {
+ 	if (GSConfig.UserHacks_DisableDepthSupport)
+@@ -1194,6 +1236,26 @@ GSTextureCache::Source* GSTextureCache::LookupDepthSource(const bool is_depth, c
+ 	GSTexture* const gpu_clut = (psm_s.pal > 0) ? g_gs_renderer->m_mem.m_clut.GetGPUTexture() : nullptr;
+ 	Source* src = FindSourceInMap(TEX0, TEXA, psm_s, clut, gpu_clut, GSVector2i(0, 0), region,
+ 		region.IsFixedTEX0(TEX0), m_src.m_map[TEX0.TBP0 >> 5], CLAMP, r);
++	// [tc3] 2026-11-29, RRV_PCSX2_GS_TEMPZ_READ=1: a source made from GS memory (not from a target) must not answer
++	// for an address inside a live depth target: nothing reads the depth buffer back, so that memory is blank or
++	// stale. Time Crisis 3's night haze reads the depth buffer as 8-bit tiles; a memory source made once kept being
++	// found here, and the haze was built from blank memory (later from leftovers: a pattern of squares in the sniper
++	// scope). The entry is dropped and the depth target is looked up below. Needs proper testing elsewhere.
++	if (src && !src->m_target && !src->m_from_target)
++	{
++		if (RrvDepthReadFix())
++		{
++			for (auto t : m_dst[DepthStencil])
++			{
++				if (t->m_used && t->m_age <= 1 && RrvInsideLiveZ(t, TEX0.TBP0) && RrvDepthReadable(t, TEX0.TBP0, TEX0.TBW, TEX0.PSM, r))
++				{
++					m_src.RemoveAt(src);
++					src = nullptr;
++					break;
++				}
++			}
++		}
++	}
+ 	if (src)
+ 	{
+ 		GL_CACHE("TC: src hit: (0x%x, %s)", TEX0.TBP0, GSUtil::GetPSMName(TEX0.PSM));
+@@ -1218,7 +1280,7 @@ GSTextureCache::Source* GSTextureCache::LookupDepthSource(const bool is_depth, c
+ 
+ 	for (auto t : m_dst[DepthStencil])
+ 	{
+-		if (!t->m_used || (!t->m_dirty.empty() && !is_depth))
++		if (!t->m_used || (!RrvDepthReadable(t, bp, TEX0.TBW, psm, r) && !is_depth))
+ 			continue;
+ 
+ 		if (GSUtil::HasSharedBits(bp, psm, t->m_TEX0.TBP0, t->m_TEX0.PSM))
+@@ -1411,6 +1473,24 @@ GSTextureCache::Source* GSTextureCache::LookupSource(const bool is_color, const
+ 	if (!src)
+ 		src = FindSourceInMap(TEX0, TEXA, psm_s, clut, gpu_clut, compare_lod, region, is_fixed_tex0, m_src.m_map[lookup_page], CLAMP, r);
+ 
++	// [tc3] 2026-11-29, RRV_PCSX2_GS_TEMPZ_READ=1: as in LookupDepthSource, a source made from GS memory does not
++	// answer for an address inside a live depth target; the search below then finds the depth target.
++	if (src && !src->m_target && !src->m_from_target && !GSConfig.UserHacks_DisableDepthSupport)
++	{
++		if (RrvDepthReadFix())
++		{
++			for (auto t : m_dst[DepthStencil])
++			{
++				if (t->m_used && t->m_age <= 1 && RrvInsideLiveZ(t, TEX0.TBP0) && RrvDepthReadable(t, TEX0.TBP0, TEX0.TBW, TEX0.PSM, r))
++				{
++					m_src.RemoveAt(src);
++					src = nullptr;
++					break;
++				}
++			}
++		}
++	}
++
+ 	if (src && src->m_from_target && GSConfig.UserHacks_TextureInsideRt >= GSTextureInRtMode::MergeTargets && GSLocalMemory::GetUnwrappedEndBlockAddress(TEX0.TBP0, TEX0.TBW, TEX0.PSM, r) > src->m_from_target->m_end_block)
+ 	{
+ 		m_src.RemoveAt(src);
+@@ -2138,7 +2218,7 @@ GSTextureCache::Source* GSTextureCache::LookupSource(const bool is_color, const
+ 			{
+ 				for (auto t : m_dst[DepthStencil])
+ 				{
+-					if (t->m_age <= 1 && t->m_used && t->m_dirty.empty() && GSUtil::HasSharedBits(psm, t->m_TEX0.PSM) && t->Inside(bp, bw, psm, block_boundary_rect))
++					if (t->m_age <= 1 && t->m_used && RrvDepthReadable(t, bp, bw, psm, block_boundary_rect) && GSUtil::HasSharedBits(psm, t->m_TEX0.PSM) && t->Inside(bp, bw, psm, block_boundary_rect))
+ 					{
+ 						GL_INS("TC: Warning depth format read as color format. Pixels will be scrambled");
+ 						// Let's fetch a depth format texture. Rational, it will avoid the texture allocation and the

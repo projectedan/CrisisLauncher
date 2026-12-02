@@ -1,0 +1,4 @@
+#pragma once
+// [cz-recomp] 2026-11-26: see <cstdint> here. The compiler's own <float.h> (FLT_MAX and the rest), as the C++
+// library's <cfloat> gives them.
+#include <float.h>

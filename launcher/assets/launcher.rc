@@ -1,0 +1,3 @@
+// The program's icon (assets\launcher.ico, drawn by tools\icon.py). Named GLFW_ICON: the window library takes the
+// icon of that name for the window and the taskbar, and Explorer shows the exe's first icon.
+GLFW_ICON ICON "launcher.ico"

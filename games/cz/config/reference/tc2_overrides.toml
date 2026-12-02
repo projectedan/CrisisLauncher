@@ -1,0 +1,48 @@
+# Hand-made adjustments merged by tools/make_config.py into config/tc2.toml.
+# Every entry says why. Selectors are "name@0xADDRESS" (the function's start in SLUS_202.19).
+# Time Crisis 3's entries (E:\Download\TimeCrisis3-Recomp\config\overrides.toml) show the kinds of fix to expect:
+# sceCdDiskReady, the i.LINK receive thread, sceMpegIsEnd, sceGsSetDefClear, data taken for code, hidden functions.
+
+# SDK functions to recompile from the game instead of binding to a runtime handler.
+drop_stubs = [
+  # The runtime's sceGsSetDefClear is a no-op; the game's SDK copy builds the clear packet (Time Crisis 3: stale
+  # depth rejected almost the whole scene without it). Carried over before the first boot, not yet seen here.
+  "sceGsSetDefClear@0x002ADE40",
+  # The runtime's sceIpuInit loads the IPU's quantisation and VQ tables from fixed addresses (0x1721E0, 0x172230)
+  # that belong to some other game. Here those addresses are program code, so every picture the menus decode with
+  # the IPU came out as blocky noise (the main menu's background and option pictures; user, 2026-11-16; FIFO trace
+  # TC3_IPU_REGS=1 showed MIPS instructions going in as the tables). The game's own libipu copy has its tables.
+  "sceIpuInit@0x002B2CF8",
+]
+
+# Extra bindings to runtime handlers (handler@address), including ret0 / ret1 / reta0 for triage.
+stubs = [
+  # libmpeg's sceMpegIsEnd (`return mpeg->sys->isEnd`, between sceMpegGetDecodeMode 0x2B3348 and sceMpegReset
+  # 0x2B3388); the analyzer missed it. The three instructions are word for word Time Crisis 3's at 0x26DCC0, where
+  # the recompiled copy read libmpeg's own block (never filled by the runtime's MPEG stubs) and movies froze.
+  "sceMpegIsEnd@0x002B3368",
+  # libcdvd's sceCdDiskReady; the analyzer missed it. All 126 instructions match Time Crisis 3's at 0x264128
+  # (tools/match_tc3.py), which binds a Sony disc server (0x8000059A) the runtime lacks and retries forever.
+  "sceCdDiskReady@0x002BB258",
+  # FUN_00214f38 creates and starts the i.LINK link-play receive thread (entry 0x214D70, priority 90, above the
+  # main thread's 100), as Time Crisis 3's FUN_00238630 does. i.LINK fails to start here ("sce1394Initialize():
+  # failed"), its blocking receive returns at once, and the thread never yields: boot 1 (2026-11-16) sat at 5
+  # fields a second with thread 2 running and thread 1 ready at 0x215218. Not starting it is a PS2 with no link
+  # cable. Remove if link play is ever rebuilt over the network.
+  "ret0@0x00214F38",
+]
+
+# Ghidra label records outside any function that are data, not code.
+not_code = [
+]
+
+# Extra entry points and functions to skip.
+entry_points = [
+]
+skip = [
+]
+
+# Instruction patches (address -> replacement word), applied by the recompiler:
+# [[patches]]
+# address = "0x00123456"
+# value = "0x00000000"

@@ -1,0 +1,133 @@
+diff --git a/a/pcsx2/GS/Renderers/DX11/GSDevice11.cpp b/b/pcsx2/GS/Renderers/DX11/GSDevice11.cpp
+index 2ff4ade..d73388b 100644
+--- a/a/pcsx2/GS/Renderers/DX11/GSDevice11.cpp
++++ b/b/pcsx2/GS/Renderers/DX11/GSDevice11.cpp
+@@ -1193,8 +1193,11 @@ void GSDevice11::EndPresent()
+ 		DXGI_FRAME_STATISTICS stats = {};
+ 		if (FAILED(swap_chain->GetFrameStatistics(&stats)))
+ 			stats = {};
++		UINT rrv_last_present = 0;
++		if (FAILED(swap_chain->GetLastPresentCount(&rrv_last_present)))
++			rrv_last_present = 0;
+ 		rrv_pacer.AfterPresent(row, stats.PresentCount, stats.PresentRefreshCount, stats.SyncRefreshCount,
+-			stats.SyncQPCTime.QuadPart);
++			stats.SyncQPCTime.QuadPart, interval, rrv_last_present);
+ 		if (result == S_OK)
+ 			GSRrvRecordDirectPresent();
+ 	};
+diff --git a/a/pcsx2/GS/Renderers/DX11/RRVPresentPacer.h b/b/pcsx2/GS/Renderers/DX11/RRVPresentPacer.h
+index 2f863c0..61ae6a3 100644
+--- a/a/pcsx2/GS/Renderers/DX11/RRVPresentPacer.h
++++ b/b/pcsx2/GS/Renderers/DX11/RRVPresentPacer.h
+@@ -109,6 +109,10 @@ struct RrvPresentPacerWin
+ 	unsigned last_interval = 0, room_count = 0;
+ 	double room_now = 1.0, room_before = 0.0;
+ 	double waited = 0.0, gpu_waited = 0.0;
++	// TC3: the sync-interval cadence against the hand-over (Cadence). RRV_PCSX2_GS_PRESENT_REALIGN=0 turns it off.
++	bool realign = true, slip_next = false;
++	unsigned cadence_behind = 0, cadence_hold = 0, cadence_check = 0, cadence_ok = 0, cadence_failed = 0;
++	unsigned long long slips = 0, cadence_seen[4] = {0, 0, 0, 0}; // excess 0, 1, 2 or more, not known
+ 
+ 	// The display's vertical blanks, from the DXGI frame statistics.
+ 	unsigned sync_refresh = 0;
+@@ -159,6 +163,7 @@ struct RrvPresentPacerWin
+ 		pace = !EnvOff("RRV_PCSX2_GS_PRESENT_PACING");
+ 		use_thread = !EnvOff("RRV_PCSX2_GS_PRESENT_THREAD");
+ 		vblank_lock = !EnvOff("RRV_PCSX2_GS_PRESENT_VBLANK_LOCK");
++		realign = !EnvOff("RRV_PCSX2_GS_PRESENT_REALIGN");
+ 		if (const char* v = std::getenv("RRV_PCSX2_GS_PRESENT_INTERVAL"); v && v[0] >= '0' && v[0] <= '4' && !v[1])
+ 			interval_mode = v[0] - '0';
+ 		if (const char* v = std::getenv("RRV_PCSX2_GS_VRR"); v && (v[0] == '0' || v[0] == '1') && !v[1])
+@@ -361,6 +366,13 @@ struct RrvPresentPacerWin
+ 			if (whole >= 1.0 && whole <= 4.0 && std::fabs(ratio - whole) < 0.02 * whole)
+ 				interval = static_cast<unsigned>(whole);
+ 		}
++		// TC3: one present a refresh short brings the cadence a refresh earlier (Cadence).
++		if (interval >= 2 && slip_next)
++		{
++			slip_next = false;
++			--interval;
++			++slips;
++		}
+ 		if (interval)
+ 		{
+ 			++interval_presents;
+@@ -491,10 +503,68 @@ struct RrvPresentPacerWin
+ 			idle.notify_all();
+ 		}
+ 	}
++	// TC3. With a sync interval of 2 or more DXGI shows a picture no sooner than that many refreshes after the one
++	// before, so the pictures go up on every second refresh, and which of the two that is was settled by the last
++	// hitch. The game hands its pictures over at a fixed point of a refresh (its clock is locked to the display), so
++	// each either goes up at the next refresh or waits a whole refresh more (measured in play: 5.8 ms or 14.2 ms to
++	// the screen). `excess` is how many refreshes later than the next one the present just made will go up: the
++	// refresh the last shown present went up at, plus the interval for every present queued after it, against the
++	// refresh after now. When that has been exactly 1 for half a second, the next present is made with an interval
++	// one shorter, once (SyncInterval): the picture before it stays up one refresh less, and the cadence is on the
++	// other refresh from then on. Not again for two seconds.
++	void Cadence(unsigned interval, unsigned last_present, unsigned shown_present, unsigned shown_refresh)
++	{
++		if (interval < 2 || !last_present || !shown_present || !shown_refresh || display != Display::Fixed || refresh_period <= 0.0 ||
++			!sync_refresh)
++		{
++			++cadence_seen[3];
++			cadence_behind = 0;
++			return;
++		}
++		const long long queued = static_cast<long long>(last_present) - static_cast<long long>(shown_present);
++		const double since = Now() - sync_time;
++		if (queued < 1 || queued > 4 || since < 0.0 || since > 0.25)
++		{
++			++cadence_seen[3];
++			cadence_behind = 0;
++			return;
++		}
++		const long long next_refresh = static_cast<long long>(sync_refresh) + static_cast<long long>(std::floor(since / refresh_period)) + 1;
++		const long long goes_up = static_cast<long long>(shown_refresh) + static_cast<long long>(interval) * queued;
++		const long long excess = goes_up - next_refresh;
++		++cadence_seen[excess <= 0 ? 0 : excess == 1 ? 1 : 2];
++		// After a realignment the pictures must be going up on the next refresh. If they are not, twice, this
++		// reading of the display's counts is wrong for this machine: stop realigning rather than hitch for nothing.
++		if (cadence_check)
++		{
++			cadence_ok += excess <= 0;
++			if (--cadence_check == 0 && cadence_ok < 30 && ++cadence_failed >= 2)
++			{
++				realign = false;
++				std::fprintf(stderr, "[pcsx2-gs-bridge] present cadence: realigning did not bring the pictures a refresh earlier; turned off\n");
++			}
++		}
++		if (cadence_hold)
++		{
++			--cadence_hold;
++			cadence_behind = 0;
++			return;
++		}
++		cadence_behind = excess == 1 ? cadence_behind + 1 : 0;
++		if (realign && cadence_behind >= 30)
++		{
++			slip_next = true;
++			cadence_behind = 0;
++			cadence_hold = 120;
++			cadence_check = 60;
++			cadence_ok = 0;
++		}
++	}
+ 	void AfterPresent(unsigned long long row, unsigned present_count = 0, unsigned present_refresh = 0,
+-		unsigned sync_refresh_count = 0, long long sync_qpc = 0)
++		unsigned sync_refresh_count = 0, long long sync_qpc = 0, unsigned interval = 0, unsigned last_present = 0)
+ 	{
+ 		Sync(sync_refresh_count, sync_qpc);
++		Cadence(interval, last_present, present_count, present_refresh);
+ 		if (!rows || row >= kTraceRows)
+ 			return;
+ 		rows[row].returned = Now();
+@@ -512,6 +582,8 @@ struct RrvPresentPacerWin
+ 			"last_refresh_hz=%.3f\n",
+ 			presents, late, reanchors, gpu_waited * 1e3 / n, waited * 1e3 / n, threaded, immediate_presents, vrr_found, vrr_lost, hurried, pulled * 1e3 / n, snapped, last_interval,
+ 			interval_presents, seen_fixed, seen_variable, refresh_period > 0.0 ? 1.0 / refresh_period : 0.0);
++		std::fprintf(stderr, "[pcsx2-gs-bridge] present cadence: on the next refresh %llu, one refresh behind %llu, more %llu, not known %llu; realigned %llu times, %u without effect (realign=%d)\n",
++			cadence_seen[0], cadence_seen[1], cadence_seen[2], cadence_seen[3], slips, cadence_failed, realign ? 1 : 0);
+ 		if (!rows)
+ 			return;
+ 		FILE* f = std::fopen(trace_path.c_str(), "w");

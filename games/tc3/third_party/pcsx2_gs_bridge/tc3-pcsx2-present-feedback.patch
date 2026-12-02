@@ -1,0 +1,300 @@
+diff --git a/pcsx2/GS/GS.h b/pcsx2/GS/GS.h
+--- a/pcsx2/GS/GS.h
++++ b/pcsx2/GS/GS.h
+@@ -198,6 +198,19 @@
+ extern GSRrvWait g_rrv_wait_reason;
+ extern GSRrvRead g_rrv_read_cause;
+ u64 GSRrvNowNs();
++// TC3 present feedback (GSDeviceVK.cpp, RrvPresentFeedback): a presented picture, when its present was called and
++// when the display had it (both GSRrvNowNs), and the reader's state.
++struct GSRrvPresentShown
++{
++	u64 id, present_ns, shown_ns;
++};
++struct GSRrvPresentFeedbackState
++{
++	u64 timed_out, failed;
++	u32 in_use;
++};
++u32 GSRrvPresentFeedbackRead(GSRrvPresentShown* out, u32 max, GSRrvPresentFeedbackState* state);
++void GSRrvPresentFeedbackFlush();
+ // Sets the cause of the fence waits in its scope.
+ struct GSRrvWaitReasonScope
+ {
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+@@ -28,7 +28,10 @@
+ #include "imgui.h"
+ 
+ #include <bit>
++#include <condition_variable>
++#include <deque>
+ #include <limits>
++#include <thread>
+ #include <mutex>
+ #include <sstream>
+ 
+@@ -451,6 +454,32 @@
+ #endif
+ 
+ 	m_optional_extensions.vk_ext_fragment_shader_interlock = SupportsExtension(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, false);
++
++	// TC3 present feedback (see RrvPresentFeedback): only when asked for, and only when the device has both features,
++	// asked before the extensions are put on the list (a device made with a feature it lacks is not made at all).
++	m_optional_extensions.vk_khr_present_wait = false;
++	if (const char* val = std::getenv("RRV_PCSX2_GS_PRESENT_FEEDBACK"); enable_surface && val && val[0] == '1')
++	{
++		VkPhysicalDevicePresentIdFeaturesKHR id_features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
++		VkPhysicalDevicePresentWaitFeaturesKHR wait_features = {
++			VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, &id_features};
++		VkPhysicalDeviceFeatures2 features2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &wait_features};
++		const auto listed = [&available_extension_list](const char* name) {
++			return std::find_if(available_extension_list.begin(), available_extension_list.end(),
++					   [name](const VkExtensionProperties& p) { return std::strcmp(name, p.extensionName) == 0; }) !=
++				   available_extension_list.end();
++		};
++		const bool have = listed(VK_KHR_PRESENT_ID_EXTENSION_NAME) && listed(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
++		if (have)
++			vkGetPhysicalDeviceFeatures2(m_physical_device, &features2);
++		m_optional_extensions.vk_khr_present_wait = have && id_features.presentId == VK_TRUE &&
++			wait_features.presentWait == VK_TRUE && SupportsExtension(VK_KHR_PRESENT_ID_EXTENSION_NAME, false) &&
++			SupportsExtension(VK_KHR_PRESENT_WAIT_EXTENSION_NAME, false);
++		std::fprintf(stderr, "[pcsx2-gs-bridge] present feedback: %s (extensions %s, presentId %d, presentWait %d)\n",
++			m_optional_extensions.vk_khr_present_wait ? "on" : "not available", have ? "listed" : "not listed",
++			static_cast<int>(id_features.presentId), static_cast<int>(wait_features.presentWait));
++		std::fflush(stderr);
++	}
+ 
+ 	return true;
+ }
+@@ -670,6 +699,16 @@
+ 	{
+ 		fragment_shader_interlock_ext_feature.fragmentShaderPixelInterlock = VK_TRUE;
+ 		Vulkan::AddPointerToChain(&device_info, &fragment_shader_interlock_ext_feature);
++	}
++	// TC3 present feedback (see RrvPresentFeedback).
++	VkPhysicalDevicePresentIdFeaturesKHR rrv_present_id_feature = {
++		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, nullptr, VK_TRUE};
++	VkPhysicalDevicePresentWaitFeaturesKHR rrv_present_wait_feature = {
++		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, nullptr, VK_TRUE};
++	if (m_optional_extensions.vk_khr_present_wait)
++	{
++		Vulkan::AddPointerToChain(&device_info, &rrv_present_id_feature);
++		Vulkan::AddPointerToChain(&device_info, &rrv_present_wait_feature);
+ 	}
+ 
+ 	VkResult res = vkCreateDevice(m_physical_device, &device_info, nullptr, &m_device);
+@@ -1223,6 +1262,131 @@
+ // Only the GS thread submits, so no synchronisation is needed.
+ static bool s_rrv_present_accepted = false;
+ 
++// TC3 (tc3-pcsx2-present-feedback.patch): when each presented picture reached the display.
++// With VK_KHR_present_id and VK_KHR_present_wait (RRV_PCSX2_GS_PRESENT_FEEDBACK=1) every present carries a number
++// and a helper thread waits for that number to be shown (vkWaitForPresentKHR: what DXVK and vkd3d-proton do; under
++// gamescope the answer comes from the compositor's presentation feedback). The pairs (present call, shown) are kept
++// for the bridge to read (GSRrvPresentFeedbackRead). No present is delayed or changed by this. needs proper testing
++// on each driver: on some the wait is reported to return at once.
++namespace
++{
++	struct RrvPresentFeedback
++	{
++		struct Pending
++		{
++			VkSwapchainKHR swap_chain;
++			u64 id;
++			u64 present_ns;
++		};
++		std::mutex mutex;
++		std::condition_variable cv;
++		std::thread thread;
++		std::deque<Pending> pending;
++		bool quit = false;
++		bool busy = false;
++		std::atomic<u64> generation{0}; // raised by a flush: a wait that ends after it is thrown away
++		u64 next_id = 0; // GS thread only
++		GSRrvPresentShown ring[256];
++		u64 written = 0, read = 0;
++		u64 timed_out = 0, failed = 0;
++	};
++	RrvPresentFeedback s_rrv_feedback;
++
++	void RrvPresentFeedbackThread(VkDevice device)
++	{
++		RrvPresentFeedback& f = s_rrv_feedback;
++		std::unique_lock lock(f.mutex);
++		for (;;)
++		{
++			f.cv.wait(lock, [&f] { return f.quit || !f.pending.empty(); });
++			if (f.quit)
++				return;
++			const RrvPresentFeedback::Pending p = f.pending.front();
++			f.pending.pop_front();
++			const u64 generation = f.generation.load();
++			f.busy = true;
++			lock.unlock();
++			// Short waits, so a flush (the swap chain is about to go) is never held up for long.
++			VkResult res = VK_TIMEOUT;
++			for (int tries = 0; tries < 10 && res == VK_TIMEOUT && f.generation.load() == generation; tries++)
++				res = vkWaitForPresentKHR(device, p.swap_chain, p.id, 20'000'000ull);
++			const u64 now = GSRrvNowNs();
++			lock.lock();
++			f.busy = false;
++			if (f.generation.load() == generation)
++			{
++				if (res == VK_SUCCESS)
++					f.ring[f.written++ % std::size(f.ring)] = GSRrvPresentShown{p.id, p.present_ns, now};
++				else if (res == VK_TIMEOUT)
++					f.timed_out++;
++				else
++					f.failed++;
++			}
++			f.cv.notify_all();
++		}
++	}
++
++	void RrvPresentFeedbackPush(VkDevice device, VkSwapchainKHR swap_chain, u64 id, u64 present_ns)
++	{
++		RrvPresentFeedback& f = s_rrv_feedback;
++		{
++			std::lock_guard lock(f.mutex);
++			if (!f.thread.joinable())
++			{
++				f.quit = false;
++				f.thread = std::thread(RrvPresentFeedbackThread, device);
++			}
++			if (f.pending.size() < 8) // never grows without bound if the waits stall
++				f.pending.push_back({swap_chain, id, present_ns});
++		}
++		f.cv.notify_all();
++	}
++
++	void RrvPresentFeedbackShutdown()
++	{
++		RrvPresentFeedback& f = s_rrv_feedback;
++		{
++			std::lock_guard lock(f.mutex);
++			f.pending.clear();
++			f.generation++;
++			f.quit = true;
++		}
++		f.cv.notify_all();
++		if (f.thread.joinable())
++			f.thread.join();
++	}
++} // namespace
++
++// Before a swap chain is destroyed or replaced: nothing may still be waiting on it.
++void GSRrvPresentFeedbackFlush()
++{
++	RrvPresentFeedback& f = s_rrv_feedback;
++	std::unique_lock lock(f.mutex);
++	f.pending.clear();
++	f.generation++;
++	f.cv.wait(lock, [&f] { return !f.busy; });
++}
++
++// For the bridge: the pictures shown since the last call (oldest first), and whether the feedback is in use at all.
++u32 GSRrvPresentFeedbackRead(GSRrvPresentShown* out, u32 max, GSRrvPresentFeedbackState* state)
++{
++	RrvPresentFeedback& f = s_rrv_feedback;
++	std::lock_guard lock(f.mutex);
++	if (f.written - f.read > std::size(f.ring))
++		f.read = f.written - std::size(f.ring);
++	u32 count = 0;
++	while (out && count < max && f.read < f.written)
++		out[count++] = f.ring[f.read++ % std::size(f.ring)];
++	if (state)
++	{
++		GSDeviceVK* const device = GSDeviceVK::GetInstance();
++		state->in_use = (device && device->GetOptionalExtensions().vk_khr_present_wait) ? 1 : 0;
++		state->timed_out = f.timed_out;
++		state->failed = f.failed;
++	}
++	return count;
++}
++
+ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
+ {
+ 	s_rrv_present_accepted = false;
+@@ -1350,9 +1514,18 @@
+ 
+ 	if (present_swap_chain)
+ 	{
+-		const VkPresentInfoKHR present_info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
++		VkPresentInfoKHR present_info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
+ 			present_swap_chain->GetRenderingFinishedSemaphorePtr(), 1, present_swap_chain->GetSwapChainPtr(),
+ 			present_swap_chain->GetCurrentImageIndexPtr(), nullptr};
++		// TC3 present feedback: this present's number (see RrvPresentFeedback).
++		u64 rrv_present_id = 0;
++		VkPresentIdKHR rrv_present_id_info = {VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &rrv_present_id};
++		const VkSwapchainKHR rrv_present_chain = *present_swap_chain->GetSwapChainPtr();
++		if (m_optional_extensions.vk_khr_present_wait)
++		{
++			rrv_present_id = ++s_rrv_feedback.next_id;
++			present_info.pNext = &rrv_present_id_info;
++		}
+ 
+ 		present_swap_chain->ResetImageAcquireResult();
+ 
+@@ -1382,6 +1555,8 @@
+ 		}
+ 
+ 		s_rrv_present_accepted = true;
++		if (rrv_present_id != 0)
++			RrvPresentFeedbackPush(m_device, rrv_present_chain, rrv_present_id, rrv_present_start);
+ 
+ 		// Grab the next image as soon as possible, that way we spend less time blocked on the next
+ 		// submission. Don't care if it fails, we'll deal with that at the presentation call site.
+@@ -2283,6 +2458,8 @@
+ void GSDeviceVK::Destroy()
+ {
+ 	std::unique_lock lock(s_instance_mutex);
++
++	RrvPresentFeedbackShutdown(); // TC3 present feedback: its thread uses this device
+ 
+ 	GSDevice::Destroy();
+ 
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
+@@ -47,6 +47,7 @@
+ 		bool vk_khr_shader_non_semantic_info : 1;
+ 		bool vk_ext_attachment_feedback_loop_layout : 1;
+ 		bool vk_ext_fragment_shader_interlock : 1;
++		bool vk_khr_present_wait : 1; // TC3 present feedback: VK_KHR_present_id and VK_KHR_present_wait, both on
+ 	};
+ 
+ 	// Global state accessors
+diff --git a/pcsx2/GS/Renderers/Vulkan/VKEntryPoints.inl b/pcsx2/GS/Renderers/Vulkan/VKEntryPoints.inl
+--- a/pcsx2/GS/Renderers/Vulkan/VKEntryPoints.inl
++++ b/pcsx2/GS/Renderers/Vulkan/VKEntryPoints.inl
+@@ -216,6 +216,7 @@
+ VULKAN_DEVICE_ENTRY_POINT(vkGetSwapchainImagesKHR, false)
+ VULKAN_DEVICE_ENTRY_POINT(vkAcquireNextImageKHR, false)
+ VULKAN_DEVICE_ENTRY_POINT(vkQueuePresentKHR, false)
++VULKAN_DEVICE_ENTRY_POINT(vkWaitForPresentKHR, false)
+ 
+ // Vulkan 1.1 functions.
+ VULKAN_DEVICE_ENTRY_POINT(vkGetBufferMemoryRequirements2, true)
+diff --git a/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp b/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
+--- a/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
+@@ -373,6 +373,9 @@
+ 		return false;
+ 	}
+ 
++	// TC3 present feedback: nothing may still be waiting on the swap chain that is about to be retired or destroyed.
++	GSRrvPresentFeedbackFlush();
++
+ 	// Store the old/current swap chain when recreating for resize
+ 	// Old swap chain is destroyed regardless of whether the create call succeeds
+ 	VkSwapchainKHR old_swap_chain;
+@@ -537,6 +540,7 @@
+ 	if (m_swap_chain == VK_NULL_HANDLE)
+ 		return;
+ 
++	GSRrvPresentFeedbackFlush(); // TC3 present feedback: no wait may be left on it
+ 	vkDestroySwapchainKHR(GSDeviceVK::GetInstance()->GetDevice(), m_swap_chain, nullptr);
+ 	m_swap_chain = VK_NULL_HANDLE;
+ 	m_window_info.surface_width = 0;

@@ -1,0 +1,14 @@
+; [cz-recomp] 2026-11-26: the C runtime's printing, from the same Windows DLL the executable imports it from
+; (guest/include/std/cstdio declares it as Microsoft's headers do). fwrite, fputs, fputc, puts and putchar are the
+; calls the compiler itself turns a simple printf / fprintf into (a fixed text: fwrite), as in the executable's own
+; code (which imports all five). Only what is called ends up imported.
+LIBRARY "api-ms-win-crt-stdio-l1-1-0.dll"
+EXPORTS
+    __acrt_iob_func
+    __stdio_common_vfprintf
+    fflush
+    fputc
+    fputs
+    fwrite
+    putchar
+    puts

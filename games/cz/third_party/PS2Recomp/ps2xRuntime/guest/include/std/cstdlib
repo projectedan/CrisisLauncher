@@ -1,0 +1,29 @@
+#pragma once
+// [cz-recomp] 2026-11-26: see <cstdint> here. abs and getenv as Microsoft's headers declare them (UCRT stdlib.h, MSVC
+// <cstdlib>), see <cmath> here. getenv is the C runtime's own, imported from the same Windows DLL as the executable's
+// (guest/lib/crt_environment.def): the executable uses the shared C runtime (/MD), so the game code sees the very
+// same environment, with what the executable set itself.
+#include <stdlib.h>
+
+extern "C" {
+int __cdecl abs(int _X);
+long __cdecl labs(long _X);
+long long __cdecl llabs(long long _X);
+double __cdecl fabs(double _X);
+inline float __cdecl fabsf(float _X) { return (float)fabs(_X); } // UCRT, x64: an inline wrapper (<cmath> here too)
+__declspec(dllimport) char *__cdecl getenv(char const *_VarName);
+}
+
+extern "C++" {
+inline long abs(long const _X) throw() { return labs(_X); }
+inline long long abs(long long const _X) throw() { return llabs(_X); }
+inline double abs(double _Xx) noexcept { return ::fabs(_Xx); }
+inline float abs(float _Xx) noexcept { return ::fabsf(_Xx); }
+}
+
+namespace std {
+using ::abs;
+using ::getenv;
+using ::labs;
+using ::llabs;
+}  // namespace std

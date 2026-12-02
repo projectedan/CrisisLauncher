@@ -1,0 +1,64 @@
+#pragma once
+// [cz-recomp] 2026-11-26: see <cstdint> here. Printing as Microsoft's headers make it for x64 (UCRT stdio.h,
+// corecrt_stdio_config.h, vadefs.h): fprintf / vfprintf / printf are inline wrappers around the C runtime's
+// __stdio_common_vfprintf, and stdout / stderr are __acrt_iob_func(1) / (2), so the game code's prints compile as in
+// the runtime build (logs\split, compare_asm.py). The DLL imports these from the same Windows C runtime DLL as the
+// executable (guest/lib/crt_stdio.def); the executable uses the shared C runtime (/MD), so it is the very same
+// stream (its log, through the pipe tc3_log_writer.cpp set up).
+#include <stdarg.h>
+#include <cstddef>
+
+extern "C" {
+typedef struct _iobuf { void *_Placeholder; } FILE;
+typedef struct __crt_locale_pointers *_locale_t;
+void __cdecl __va_start(va_list *, ...);
+__declspec(dllimport) FILE *__cdecl __acrt_iob_func(unsigned _Ix);
+__declspec(dllimport) int __cdecl __stdio_common_vfprintf(unsigned __int64 _Options, FILE *_Stream, char const *_Format,
+                                                         _locale_t _Locale, va_list _ArgList);
+__declspec(dllimport) int __cdecl fflush(FILE *_Stream);
+
+// the C runtime's printf options word, one per module (0 unless a program asks for legacy behaviour: never here)
+__declspec(noinline) inline unsigned __int64 *__cdecl __local_stdio_printf_options(void)
+{
+    static unsigned __int64 _OptionsStorage;
+    return &_OptionsStorage;
+}
+inline int __cdecl _vfprintf_l(FILE *const _Stream, char const *const _Format, _locale_t const _Locale, va_list _ArgList)
+{
+    return __stdio_common_vfprintf(*__local_stdio_printf_options(), _Stream, _Format, _Locale, _ArgList);
+}
+inline int __cdecl vfprintf(FILE *const _Stream, char const *const _Format, va_list _ArgList)
+{
+    return _vfprintf_l(_Stream, _Format, NULL, _ArgList);
+}
+inline int __cdecl fprintf(FILE *const _Stream, char const *const _Format, ...)
+{
+    int _Result;
+    va_list _ArgList;
+    ((void)(__va_start(&_ArgList, _Format)));
+    _Result = _vfprintf_l(_Stream, _Format, NULL, _ArgList);
+    ((void)(_ArgList = (va_list)0));
+    return _Result;
+}
+inline int __cdecl printf(char const *const _Format, ...)
+{
+    int _Result;
+    va_list _ArgList;
+    ((void)(__va_start(&_ArgList, _Format)));
+    _Result = _vfprintf_l(__acrt_iob_func(1), _Format, NULL, _ArgList);
+    ((void)(_ArgList = (va_list)0));
+    return _Result;
+}
+}
+
+#define stdin (__acrt_iob_func(0))
+#define stdout (__acrt_iob_func(1))
+#define stderr (__acrt_iob_func(2))
+
+namespace std {
+using ::FILE;
+using ::fflush;
+using ::fprintf;
+using ::printf;
+using ::vfprintf;
+}  // namespace std

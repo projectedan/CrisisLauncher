@@ -1,0 +1,281 @@
+# Hand-made adjustments merged by tools/make_config.py into config/cz.toml.
+# Every entry says why. Selectors are "name@0xADDRESS" (the function's start in SLUS_209.27).
+# Time Crisis II's entries (config/reference/tc2_overrides.toml) and Time Crisis 3's
+# (E:\Download\TimeCrisis3-Recomp\config\overrides.toml) show the kinds of fix to expect: SDK functions the
+# runtime handles wrongly (sceGsSetDefClear, sceIpuInit, sceMpegIsEnd, sceCdDiskReady), a link-play thread that
+# starves the main thread, data taken for code, hidden functions. Each is added here only once found in this game.
+
+# Where the code is. This executable has no section names (one unnamed section over its one read/write/execute
+# segment), so make_config.py cannot find .text by name, and without this Ghidra's labels in data and VU code
+# (89 records, about 1 MB, the largest a 57 KB "function" at 0x374490) would be recompiled as functions.
+# 0x100000-0x28DBFC holds every function (zeros follow). Left out on purpose: 0x2D4668-0x2D5B60, MIPS code that
+# addresses 0x8007xxxx and ends in `eret` (the SDK's kernel patch, copied into kernel memory at boot; the runtime
+# provides the kernel, so it never runs at these addresses).
+code_ranges = ["0x00100000-0x0028DC00"]
+
+# SDK functions to recompile from the game instead of binding to a runtime handler.
+drop_stubs = [
+  # The runtime's sceGsSetDefClear is a no-op; the game's SDK copy builds the clear packet (Time Crisis 3: stale
+  # depth rejected almost the whole scene without it; Time Crisis II carried it over too). All 65 instructions match
+  # Time Crisis 3's 0x2654D0 and Time Crisis II's 0x2ADE40 (tools/match_tc3.py). Carried over before the first boot.
+  "sceGsSetDefClear@0x00101F80",
+  # The draw / display environment family (2026-11-20, boot 29). The runtime's sceGsPutDrawEnv and sceGsSwapDBuff
+  # write the registers into the runtime's own GS model instead of sending the packet, so PCSX2's GS never received
+  # XYOFFSET (nor PRMODECONT, COLCLAMP, DTHE): every vertex (x 1856-2240) fell outside the 512-wide scissor and the
+  # picture stayed black, also in the software renderer replaying a GS dump. The game's own copies send the packet by
+  # GIF DMA (normal mode, D2_QWC / D2_MADR / D2_CHCR = 0x101) and write DISPFB / DISPLAY themselves, as on a console.
+  # The game calls sceGsSetDefDBuff (0x143540, 0x101130), sceGsSwapDBuff (0x143AB0, every VSync) and sceGsPutDrawEnv
+  # (0x101130); the helpers they call are dropped with them, so the structures are the SDK's own throughout.
+  "sceGsSetDefDispEnv@0x00101898",
+  "sceGsPutDispEnv@0x00101C10",
+  "sceGszbufaddr@0x00101CD0",
+  "sceGsSetDefDrawEnv@0x00101D98",
+  "sceGsPutDrawEnv@0x00102088",
+  "sceGsSetDefDBuff@0x00102170",
+  "sceGsSwapDBuff@0x00102408",
+  # libm's double-precision fabs, ceil and floor (2026-11-21, boot 31). The EE has no double FPU: the game's copies
+  # take the double in a0 and return it in v0 (software floating point; fptodp 0x116E00 and dptofp 0x1179B8 around
+  # them are recompiled from the game). The runtime's handlers of those names read a float from f12 and write f0, so
+  # v0 came back unchanged: fabs returned its argument with the sign. The dialog's mirrored pieces (texture rectangle
+  # u1 < u0) take their size as fabs(u1 - u0); with the sign they extended the wrong way, off by one piece (the right
+  # edge drawn at x 416-448 instead of 448-480, and so on; PCSX2 reference picture from the user). 59 game functions
+  # call these three. Neither Time Crisis game binds them. fabsf (0x114E18) is single precision, f12 -> f0 on the EE
+  # too, and stays bound.
+  "fabs@0x001146C0",
+  "ceil@0x001144B0",
+  "floor@0x001146F8",
+  # The frame-buffer read-back (2026-11-21, attract sequence). The runtime's sceGsSetDefStoreImage calls its
+  # sceGsSetDefLoadImage, which builds an upload packet with no FINISH; the game's read-back (FUN_00142060, list
+  # entries of type 1) sends that packet and waits for the GS's FINISH, which never came: the attract froze about
+  # 20 s in, inside the VSync handler. The game's copies build the SDK's store-image packet.
+  "sceGsSetDefStoreImage@0x00102818",
+  "sceGsExecStoreImage@0x00102958",
+  # libc's rand (2026-11-26, the camera jump when the player is hit). The game's copy is newlib's: state * 0x5851F42D
+  # 4C957F2D + 1 kept in the reentrancy block ([0x2D7B70] + 0xA8, also what the game's own srand sets), returning
+  # (state >> 32) & 0x7FFFFFFF. The runtime's handler returns std::rand() & 0x7FFF, 65536 times smaller and blind to
+  # the game's seed. The hit's camera shake scales rand() by that range, so it came out the same push every frame:
+  # the camera jumped low and close and stayed there for the explosion instead of shaking (user's clip
+  # 2026-11-26_08-18-37 at 12.5 s; scripted hits in area 1). Time Crisis 3 binds no rand; Time Crisis II does.
+  "rand@0x0011BFB8",
+]
+
+# Extra bindings to runtime handlers (handler@address), including ret0 / ret1 / reta0 for triage.
+stubs = [
+  # libloadfile's sceSifFreeIopHeap (2026-11-28, found in Time Crisis II), between sceSifAllocIopHeap 0x10C040 and
+  # sceSifLoadIopHeap 0x10C1C8; the analyzer missed it. Its recompiled copy asks the console's IOP heap server
+  # (function 2), which the runtime does not have (the allocation is the runtime's own handler), so nothing the game
+  # freed was ever given back: every sound bank's transfer buffer stayed, and a long session ran the IOP heap dry
+  # (Time Crisis II after a whole campaign: "[iop] heap full", a black screen after the initials).
+  "sceSifFreeIopHeap@0x0010C130",
+  # (libsifload is bound by the recompiler by name, as in the other games. Boot 1's endless module-load retry was the
+  # runtime reading the path on the scratchpad stack from main RAM: fixed in Kernel/Syscalls/Helpers/Loader.h.)
+  # libc's sceDevctl (an RPC to the IOP's file server, then WaitSema for its end callback). The game calls it twice
+  # at start (FUN_0024d080: sceDevctl("cdrom0:", 0x438A / 0x4324, &word, 4, 0, 0): CD driver settings). The runtime
+  # serves file I/O through its own handlers, not that RPC, so the callback never came and boot 5 (2026-11-20) sat
+  # in WaitSema at 0x10BBD4 with the display off. Neither Time Crisis game calls it. Success, as on a console.
+  "ret0@0x0010B9D8",
+]
+
+# Ghidra rows that are not code (labels in data or VU code taken for functions).
+not_code = [
+]
+
+# Functions Ghidra did not find (reached through pointers, tail jumps).
+entry_points = [
+  # [cz] 2026-11-21: functions reached only through pointers in data, found by a scan (tools: a word in data that
+  # points into the code just after a `jr ra` and its delay slot, padding skipped; not a known function start, not
+  # inside a known function). Among them the scene table at 0x2D4028 (44 bytes a scene: function, name, two more
+  # functions): pressing Start on the title went to scene 19 "Zone Select", whose function 0x1D81A0 was never
+  # recompiled, so main() ended there and the game stood on a dimmed title. 0x18B8B0 and 0x1D4DB0 are scene
+  # functions the scan missed (added by hand).
+  "cz_ptr_10051c@0x0010051C",
+  "cz_ptr_10b79c@0x0010B79C",
+  "cz_ptr_122820@0x00122820",
+  "cz_ptr_122830@0x00122830",
+  "cz_ptr_122840@0x00122840",
+  "cz_ptr_123b30@0x00123B30",
+  "cz_ptr_123ba0@0x00123BA0",
+  "cz_ptr_13a148@0x0013A148",
+  "cz_ptr_13a7b4@0x0013A7B4",
+  "cz_ptr_13a7fc@0x0013A7FC",
+  "cz_ptr_13ab38@0x0013AB38",
+  "cz_ptr_160c90@0x00160C90",
+  "cz_ptr_160ca0@0x00160CA0",
+  "cz_ptr_160cb0@0x00160CB0",
+  "cz_ptr_160cc0@0x00160CC0",
+  "cz_ptr_160cd0@0x00160CD0",
+  "cz_ptr_160ce0@0x00160CE0",
+  "cz_ptr_18b8a0@0x0018B8A0",
+  "cz_ptr_18b8b0@0x0018B8B0",
+  "cz_ptr_1903f0@0x001903F0",
+  "cz_ptr_190400@0x00190400",
+  "cz_ptr_190410@0x00190410",
+  "cz_ptr_19c7a0@0x0019C7A0",
+  "cz_ptr_19f140@0x0019F140",
+  "cz_ptr_19f360@0x0019F360",
+  "cz_ptr_19f584@0x0019F584",
+  "cz_ptr_1a0b50@0x001A0B50",
+  "cz_ptr_1a0ea0@0x001A0EA0",
+  "cz_ptr_1a15e0@0x001A15E0",
+  "cz_ptr_1a1d40@0x001A1D40",
+  "cz_ptr_1a1d80@0x001A1D80",
+  "cz_ptr_1a4a50@0x001A4A50",
+  "cz_ptr_1a4c90@0x001A4C90",
+  "cz_ptr_1b5160@0x001B5160",
+  "cz_ptr_1b51b0@0x001B51B0",
+  "cz_ptr_1bbe00@0x001BBE00",
+  "cz_ptr_1bbe20@0x001BBE20",
+  "cz_ptr_1bbf10@0x001BBF10",
+  "cz_ptr_1bcae0@0x001BCAE0",
+  "cz_ptr_1c1520@0x001C1520",
+  "cz_ptr_1c1c60@0x001C1C60",
+  "cz_ptr_1c24f0@0x001C24F0",
+  "cz_ptr_1c2560@0x001C2560",
+  "cz_ptr_1c2590@0x001C2590",
+  "cz_ptr_1c25b0@0x001C25B0",
+  "cz_ptr_1c2a20@0x001C2A20",
+  "cz_ptr_1c2a80@0x001C2A80",
+  "cz_ptr_1c6e30@0x001C6E30",
+  "cz_ptr_1c7140@0x001C7140",
+  "cz_ptr_1c73f0@0x001C73F0",
+  "cz_ptr_1cfdd0@0x001CFDD0",
+  "cz_ptr_1cfe20@0x001CFE20",
+  "cz_ptr_1d1bb0@0x001D1BB0",
+  "cz_ptr_1d21c0@0x001D21C0",
+  "cz_ptr_1d4da0@0x001D4DA0",
+  "cz_ptr_1d4db0@0x001D4DB0",
+  "cz_ptr_1d81a0@0x001D81A0",
+  "cz_ptr_1d87b0@0x001D87B0",
+  "cz_ptr_1d87f0@0x001D87F0",
+  "cz_ptr_1d8e20@0x001D8E20",
+  "cz_ptr_1dae30@0x001DAE30",
+  "cz_ptr_1dc590@0x001DC590",
+  "cz_ptr_1dcfe0@0x001DCFE0",
+  "cz_ptr_1dd5e0@0x001DD5E0",
+  "cz_ptr_1dd950@0x001DD950",
+  "cz_ptr_1dd990@0x001DD990",
+  "cz_ptr_1de670@0x001DE670",
+  "cz_ptr_1de9a0@0x001DE9A0",
+  "cz_ptr_1e0008@0x001E0008",
+  "cz_ptr_1e000c@0x001E000C",
+  "cz_ptr_1e2840@0x001E2840",
+  "cz_ptr_1e3bc0@0x001E3BC0",
+  "cz_ptr_1e4150@0x001E4150",
+  "cz_ptr_1e4180@0x001E4180",
+  "cz_ptr_1e41b0@0x001E41B0",
+  "cz_ptr_1e41e0@0x001E41E0",
+  "cz_ptr_1e4210@0x001E4210",
+  "cz_ptr_1e4240@0x001E4240",
+  "cz_ptr_1e4270@0x001E4270",
+  "cz_ptr_1e42a0@0x001E42A0",
+  "cz_ptr_1e5270@0x001E5270",
+  "cz_ptr_1e5940@0x001E5940",
+  "cz_ptr_1e6f30@0x001E6F30",
+  "cz_ptr_1e7550@0x001E7550",
+  "cz_ptr_1f43c0@0x001F43C0",
+  "cz_ptr_1f5330@0x001F5330",
+  "cz_ptr_1f5830@0x001F5830",
+  "cz_ptr_1f6000@0x001F6000",
+  "cz_ptr_1f6610@0x001F6610",
+  "cz_ptr_1f6b60@0x001F6B60",
+  "cz_ptr_1f7c60@0x001F7C60",
+  "cz_ptr_1f8f00@0x001F8F00",
+  "cz_ptr_1f9d60@0x001F9D60",
+  "cz_ptr_1fa940@0x001FA940",
+  "cz_ptr_1fb190@0x001FB190",
+  "cz_ptr_1fb680@0x001FB680",
+  "cz_ptr_1fbd60@0x001FBD60",
+  "cz_ptr_1fc5a0@0x001FC5A0",
+  "cz_ptr_1fca90@0x001FCA90",
+  "cz_ptr_1fd230@0x001FD230",
+  "cz_ptr_1fd250@0x001FD250",
+  "cz_ptr_1fdc00@0x001FDC00",
+  "cz_ptr_1fe910@0x001FE910",
+  "cz_ptr_2008f0@0x002008F0",
+  "cz_ptr_200c50@0x00200C50",
+  "cz_ptr_200c90@0x00200C90",
+  "cz_ptr_200cf0@0x00200CF0",
+  "cz_ptr_202010@0x00202010",
+  "cz_ptr_2020d0@0x002020D0",
+  "cz_ptr_202240@0x00202240",
+  "cz_ptr_202260@0x00202260",
+  "cz_ptr_203380@0x00203380",
+  "cz_ptr_203390@0x00203390",
+  "cz_ptr_204320@0x00204320",
+  "cz_ptr_204eb0@0x00204EB0",
+  "cz_ptr_205c60@0x00205C60",
+  "cz_ptr_2061b0@0x002061B0",
+  "cz_ptr_2061c0@0x002061C0",
+  "cz_ptr_207060@0x00207060",
+  "cz_ptr_208920@0x00208920",
+  "cz_ptr_208db0@0x00208DB0",
+  "cz_ptr_208de0@0x00208DE0",
+  "cz_ptr_208e10@0x00208E10",
+  "cz_ptr_208e30@0x00208E30",
+  "cz_ptr_208e50@0x00208E50",
+  "cz_ptr_209150@0x00209150",
+  "cz_ptr_2091a0@0x002091A0",
+  "cz_ptr_2091f0@0x002091F0",
+  "cz_ptr_20a150@0x0020A150",
+  "cz_ptr_20a250@0x0020A250",
+  "cz_ptr_20a360@0x0020A360",
+  "cz_ptr_20ac70@0x0020AC70",
+  "cz_ptr_20c460@0x0020C460",
+  "cz_ptr_20c820@0x0020C820",
+  "cz_ptr_20faa0@0x0020FAA0",
+  "cz_ptr_21af90@0x0021AF90",
+  "cz_ptr_21f890@0x0021F890",
+  "cz_ptr_221090@0x00221090",
+  "cz_ptr_221430@0x00221430",
+  "cz_ptr_221eb0@0x00221EB0",
+  "cz_ptr_222250@0x00222250",
+  "cz_ptr_223510@0x00223510",
+  "cz_ptr_225500@0x00225500",
+  "cz_ptr_229be0@0x00229BE0",
+  "cz_ptr_22d020@0x0022D020",
+  "cz_ptr_22f450@0x0022F450",
+  "cz_ptr_233480@0x00233480",
+  "cz_ptr_233aa0@0x00233AA0",
+  "cz_ptr_234aa0@0x00234AA0",
+  "cz_ptr_235160@0x00235160",
+  "cz_ptr_235270@0x00235270",
+  "cz_ptr_2354f0@0x002354F0",
+  "cz_ptr_24dc20@0x0024DC20",
+  "cz_ptr_24fd40@0x0024FD40",
+  "cz_ptr_2504b0@0x002504B0",
+  "cz_ptr_258900@0x00258900",
+  "cz_ptr_25d1f0@0x0025D1F0",
+  "cz_ptr_2606f0@0x002606F0",
+  "cz_ptr_263670@0x00263670",
+  "cz_ptr_263d60@0x00263D60",
+  "cz_ptr_2667d0@0x002667D0",
+  "cz_ptr_2675b0@0x002675B0",
+  "cz_ptr_269220@0x00269220",
+  "cz_ptr_269cf0@0x00269CF0",
+  "cz_ptr_26faf0@0x0026FAF0",
+  "cz_ptr_27b640@0x0027B640",
+  "cz_ptr_27c150@0x0027C150",
+  "cz_ptr_27cce0@0x0027CCE0",
+  "cz_ptr_27fac0@0x0027FAC0",
+  "cz_ptr_282fb0@0x00282FB0",
+  "cz_ptr_2852c0@0x002852C0",
+  "cz_ptr_285560@0x00285560",
+  # [cz] 2026-11-21, a second scan: a start can follow any jump (`j`, `jr`), not only `jr ra`. The game has rows of
+  # 16-byte helpers (`j <flag test>` with the flag number in the delay slot, nop padding), reached through tables of
+  # function pointers; each one the first scan missed was swallowed by the helper before it. Story Mode called
+  # 0x1DD960 (table at 0x3B1454), which ran as part of 0x1DD950's entry: "missing target", and the game stood on the
+  # menu (the user's first play, 2026-11-21). The scan's other hits follow a plain branch (labels inside functions,
+  # left alone).
+  "cz_ptr_1d87c0@0x001D87C0",
+  "cz_ptr_1dd960@0x001DD960",
+  # [cz] 2026-11-27, Time Crisis II's pointer sweep (tools\pointer_sweep.py, checked with tools\split_check.py; see
+  # PS2-PLAYBOOK): the startup code's thread-exit stub (`addiu v1, zero, 35; syscall`, ExitThread), handed to the
+  # thread setup at 0x100158 as the place a thread goes when its function returns (Time Crisis II's 0x1000C0).
+  # Nothing registered it: a thread returning there would have stopped on a missing target. The sweep's five other
+  # candidates were padding nops or numbers.
+  "cz_ptr_1001d0@0x001001D0",
+]
+
+# Functions not to recompile.
+skip = [
+]

@@ -1,0 +1,8 @@
+; [cz-recomp] 2026-11-26: the memory functions, should a call to one stay in the game code (none does in Crisis Zone:
+; every copy has a fixed size), from the same DLL the executable uses (guest/include/std/cstring).
+LIBRARY "VCRUNTIME140.dll"
+EXPORTS
+    memcmp
+    memcpy
+    memmove
+    memset

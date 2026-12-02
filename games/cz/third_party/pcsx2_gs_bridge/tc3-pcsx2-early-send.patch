@@ -1,0 +1,33 @@
+diff --git a/a/pcsx2/GS/Renderers/DX11/GSDevice11.cpp b/b/pcsx2/GS/Renderers/DX11/GSDevice11.cpp
+index 2ff4ade..17bef66 100644
+--- a/a/pcsx2/GS/Renderers/DX11/GSDevice11.cpp
++++ b/b/pcsx2/GS/Renderers/DX11/GSDevice11.cpp
+@@ -3522,3 +3522,10 @@ void GSDevice11::SetRenderHWShaderResources(const GSHWDrawConfig& config, GSText
+ 	if (primid_texture)
+ 		PSSetShaderResource(TEXTURE_PRIMID, primid_texture);
+ }
++
++// TC3 (Time Crisis 3 port): hands the drawing issued so far to the graphics card now (see GSRrvSubmitNowVK).
++void GSRrvSubmitNowD3D11()
++{
++	if (g_gs_device && g_gs_device->GetRenderAPI() == RenderAPI::D3D11)
++		GSDevice11::GetInstance()->GetD3DContext()->Flush();
++}
+diff --git a/a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp b/b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+index e82ab89..2bda834 100644
+--- a/a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
++++ b/b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+@@ -6687,3 +6687,13 @@ void GSDeviceVK::SendHWDraw(const GSHWDrawConfig& config, GSTextureVK* draw_rt,
+ 	if (config.ps.HasColorROV() || config.ps.HasDepthROV())
+ 		g_perfmon.Put(GSPerfMon::DrawCallsROV, 1);
+ }
++
++// TC3 (Time Crisis 3 port): sends the drawing recorded so far to the graphics card now, without presenting. PCSX2
++// submits a frame's command buffer at the present, so the card's whole time for the frame fell after the hand-over;
++// the port calls this when a frame's drawing is complete, some milliseconds before that. The next draw begins a
++// new command buffer and render pass, as after the submits PCSX2 itself makes for texture uploads and readbacks.
++void GSRrvSubmitNowVK()
++{
++	if (g_gs_device && g_gs_device->GetRenderAPI() == RenderAPI::Vulkan)
++		GSDeviceVK::GetInstance()->ExecuteCommandBuffer(false);
++}

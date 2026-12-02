@@ -1,0 +1,5 @@
+; [cz-recomp] 2026-11-26: the C runtime's getenv, from the same Windows DLL the executable imports it from
+; (guest/include/std/cstdlib): the very same environment as the executable's.
+LIBRARY "api-ms-win-crt-environment-l1-1-0.dll"
+EXPORTS
+    getenv

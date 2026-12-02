@@ -1,0 +1,45 @@
+# the player's own game files and anything taken from them
+*.iso
+*.chd
+*.bin
+*.irx
+*.IRX
+*.img
+*.IMG
+SLUS_*
+/build/
+/generated/
+/ghidra/
+
+# build
+/out/
+*.zip
+*.pdb
+*.exe
+*.obj
+*.o
+
+# runtime files
+*.ini
+/logs/
+/captures/
+/cache/
+/shader_cache/
+/saves/
+/saves_test/
+/CrashDumps/
+
+# Python caches
+__pycache__/
+*.pyc
+
+# editors
+.vs/
+.vscode/
+.idea/
+# the player's own settings, written by the Quick Menu
+tc3_settings.ini
+# the pipeline list (the PCSX2 draw states this game uses, no game data): shipped with releases
+!/config/pcsx2_pipelines.bin
+# its backups (pipeline_list.py) and lists set aside by the bridge stay local
+/config/pcsx2_pipelines.bin.*

@@ -1,0 +1,55 @@
+diff --git a/third_party/vu1_codegen/vu1_recomp.py b/third_party/vu1_codegen/vu1_recomp.py
+--- a/third_party/vu1_codegen/vu1_recomp.py
++++ b/third_party/vu1_codegen/vu1_recomp.py
+@@ -16,6 +16,7 @@
+ import os
+ import struct
+ import sys
++import re
+ 
+ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ ELF = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.environ.get('VENDETTA_DATA') or ROOT, 'game', 'SLUS_206.39')
+@@ -1037,16 +1038,40 @@
+                   # Calls at other entries must begin with unknown ready cycles in the original function.
+                   fastcode.insert(2,f'    if(Vu1Compiled::state(vu).pc!=0x168u && Vu1Compiled::state(vu).pc!=0x1b8u) return {name}(vu,budgetEnd,pairsRun);')
+                   lines += fastcode+['']
++                  # Exact, bounded prototype: only cache operands that cannot be written on
++                  # any reachable path. Unknown/generic helpers forbid the optimisation.
++                  touched=set();uses={};cache_safe=True
++                  for context,at in facts:
++                      pair=prog.pairs[at if context=='P' else next_pc(at)]
++                      touched.update((pair.mark_lower[0],pair.mark_upper[0]))
++                      eu=Emitted();el=Emitted();emit_upper(eu,pair.address,pair.upper)
++                      if not pair.i_bit:emit_lower(el,pair.address,pair.lower,pair.upper)
++                      cache_safe &= not(eu.generic or el.generic)
++                      for r in re.findall(r'vu1v::operand\(vu1v::load\(s.vf\[(\d+)\]\)\)', '\n'.join(eu.lines)):
++                          uses[int(r)]=uses.get(int(r),0)+1
++                  cached=sorted((r for r in uses if r not in touched and uses[r]>=4),key=lambda r:(-uses[r],r))[:4] if cache_safe else []
++                  cachedname=name+'_ready_cached';cachedcode=list(fastcode)
++                  cachedcode[0]=cachedcode[0].replace(fastname,cachedname)
++                  # Rewrite only normalised vector loads, never raw lower-pipe reads.
++                  for r in cached:
++                      needle=f'vu1v::operand(vu1v::load(s.vf[{r}]))'
++                      cachedcode=[line.replace(needle,f'cachedVf{r}') for line in cachedcode]
++                  at=cachedcode.index('    VU1State &s = Vu1Compiled::state(vu);')+1
++                  cachedcode[at:at]=[f'    const vu1v::V cachedVf{r}=vu1v::operand(vu1v::load(s.vf[{r}]));' for r in cached]
++                  lines+=cachedcode+['']
++                  print(f'  TC3 program31 immutable operand cache: {cached}')
+                   selector=name+'_select'
+                   lines += [f'static Vu1CompiledResult {selector}(VU1Interpreter& vu,uint64_t budgetEnd,uint64_t& pairsRun) {{',
+                     '    static const bool proof=[] {const char* p=std::getenv("TC3_VU1_READY_PROOF");return p&&p[0]==\'1\';}();',
+                     '    static bool announced=false;if(proof&&!announced){std::fprintf(stderr,"[tc3:vu1-proof] program31 geometry entries enabled\\n");announced=true;}',
+                     '    static const bool fuzz=std::getenv("TC3_VU1_READY_PROOF_TEST")!=nullptr;static unsigned tested=0;static bool passed=true;',
+-                    f'    const unsigned bit=Vu1Compiled::state(vu).pc==0x168u?1u:2u;if(proof&&fuzz&&!(tested&bit)){{tested|=bit;passed&=Vu1Compiled::testSchedulingSpecialisation(vu,{name},{fastname});}}',
+-                    f'    return proof&&passed?{fastname}(vu,budgetEnd,pairsRun):{name}(vu,budgetEnd,pairsRun);','}','']
++                    f'    static const Vu1CompiledFn candidate=[]{{const char* p=std::getenv("TC3_VU1_CONST_CACHE");return p&&p[0]==\'1\'?{cachedname}:{fastname};}}();',
++                    f'    const unsigned bit=Vu1Compiled::state(vu).pc==0x168u?1u:2u;if(proof&&fuzz&&!(tested&bit)){{tested|=bit;passed&=Vu1Compiled::testSchedulingSpecialisation(vu,{name},candidate);}}',
++                    f'    return proof&&passed?candidate(vu,budgetEnd,pairsRun):{name}(vu,budgetEnd,pairsRun);','}','']
+                   lines += [f'static Vu1CompiledFn {selector}_choose() {{',
+                     '    const char* p=std::getenv("TC3_VU1_READY_PROOF");const bool on=p&&p[0]==\'1\';',
+-                    f'    return on?(std::getenv("TC3_VU1_READY_PROOF_TEST")?{selector}:{fastname}):{name};','}','']
++                    '    const char* cache=std::getenv("TC3_VU1_CONST_CACHE");',
++                    f'    return on?(std::getenv("TC3_VU1_READY_PROOF_TEST")?{selector}:(cache&&cache[0]==\'1\'?{cachedname}:{fastname})):{name};','}','']
+                   for a in roots:
+                       if a in inside:fns[a]=selector+'_choose()'
+                   before='\n'.join(code).count('::lanesAfter<');after='\n'.join(fastcode).count('::lanesAfter<')

@@ -1,0 +1,156 @@
+# Hand-made adjustments merged by tools/make_config.py into config/tc2.toml.
+# Every entry says why. Selectors are "name@0xADDRESS" (the function's start in SLUS_202.19).
+# Time Crisis 3's entries (E:\Download\TimeCrisis3-Recomp\config\overrides.toml) show the kinds of fix to expect:
+# sceCdDiskReady, the i.LINK receive thread, sceMpegIsEnd, sceGsSetDefClear, data taken for code, hidden functions.
+
+# SDK functions to recompile from the game instead of binding to a runtime handler.
+drop_stubs = [
+  # The runtime's sceGsSetDefClear is a no-op; the game's SDK copy builds the clear packet (Time Crisis 3: stale
+  # depth rejected almost the whole scene without it). Carried over before the first boot, not yet seen here.
+  "sceGsSetDefClear@0x002ADE40",
+  # The runtime's sceIpuInit loads the IPU's quantisation and VQ tables from fixed addresses (0x1721E0, 0x172230)
+  # that belong to some other game. Here those addresses are program code, so every picture the menus decode with
+  # the IPU came out as blocky noise (the main menu's background and option pictures; user, 2026-11-16; FIFO trace
+  # TC3_IPU_REGS=1 showed MIPS instructions going in as the tables). The game's own libipu copy has its tables.
+  "sceIpuInit@0x002B2CF8",
+  # libc's rand (2026-11-26, after Crisis Zone). The game's copy is the ANSI one: state * 0x41C64E6D + 0x3039, kept
+  # where the game's own srand puts it, returning it & 0x7FFFFFFF. The runtime's handler returns std::rand() & 0x7FFF,
+  # 65536 times smaller and blind to the game's seed. In Crisis Zone that turned the hit's camera shake (rand()
+  # scaled by that range) into one rigid push; with the game's own rand it shook as on a console (user, in play).
+  "rand@0x002C0270",
+]
+
+# Extra bindings to runtime handlers (handler@address), including ret0 / ret1 / reta0 for triage.
+stubs = [
+  # libmpeg's sceMpegIsEnd (`return mpeg->sys->isEnd`, between sceMpegGetDecodeMode 0x2B3348 and sceMpegReset
+  # 0x2B3388); the analyzer missed it. The three instructions are word for word Time Crisis 3's at 0x26DCC0, where
+  # the recompiled copy read libmpeg's own block (never filled by the runtime's MPEG stubs) and movies froze.
+  "sceMpegIsEnd@0x002B3368",
+  # libloadfile's sceSifFreeIopHeap (2026-11-28), between sceSifAllocIopHeap 0x2CCE40 and sceSifLoadIopHeap 0x2CCF28;
+  # the analyzer missed it. Its recompiled copy asks the console's IOP heap server (function 2), which the runtime
+  # does not have (the allocation is the runtime's own handler), so nothing the game freed was ever given back:
+  # every sound bank's 32 KB transfer buffer stayed, and after a whole campaign the 128 KB asked for after the
+  # initials screen was refused ("[iop] heap full"): a black screen for ever.
+  "sceSifFreeIopHeap@0x002CCEB0",
+  # libcdvd's sceCdDiskReady; the analyzer missed it. All 126 instructions match Time Crisis 3's at 0x264128
+  # (tools/match_tc3.py), which binds a Sony disc server (0x8000059A) the runtime lacks and retries forever.
+  "sceCdDiskReady@0x002BB258",
+  # FUN_00214f38 creates and starts the i.LINK link-play receive thread (entry 0x214D70, priority 90, above the
+  # main thread's 100), as Time Crisis 3's FUN_00238630 does. i.LINK fails to start here ("sce1394Initialize():
+  # failed"), its blocking receive returns at once, and the thread never yields: boot 1 (2026-11-16) sat at 5
+  # fields a second with thread 2 running and thread 1 ready at 0x215218. Not starting it is a PS2 with no link
+  # cable. Remove if link play is ever rebuilt over the network.
+  "ret0@0x00214F38",
+]
+
+# Ghidra label records outside any function that are data, not code.
+not_code = [
+]
+
+# Extra entry points and functions to skip.
+entry_points = [
+  # [tc2] 2026-11-24: the user's profiling session froze where the machine gun is picked up at the start of stage 2:
+  # FUN_001E0460 switches on a1 (0..4) through the table at 0x44D1D0 (jr at 0x1E04AC), but Ghidra ended the function
+  # at 0x1E04C0, so cases 2 (0x1E04CC) and 4 (0x1E04E4), which fall in the middle of the next two pieces, were never
+  # places to jump to: "[guest-branch:missing-target] ... target=0x1e04cc" and the game thread stopped (the picture
+  # stayed, nothing drawn). A scan of all 220 jump tables (every target must be a label of the jumping function or a
+  # registered entry) found only these two and _printf's (bound to the runtime, never run).
+  "tc2_case_1e04cc@0x001E04CC",
+  "tc2_case_1e04e4@0x001E04E4",
+  # [tc2] 2026-11-27: the user's profiling session froze in the final stage, as the last enemies on screen fell and
+  # the game moved on to the next section: "[guest-branch:missing-target] kind=IndirectCall op=JALR source=0x1a7ae8
+  # target=0x104730", and that game thread stopped (the picture stayed, nothing drawn, sound on). 0x104730 is a
+  # four-instruction wrapper (a1 = 0x2EC340, a2 = 0x50, tail call to FUN_001045F8), the first of a row of three
+  # (0x104740 and 0x104750 were found): Ghidra ended FUN_001045F8 at 0x104730 and never made the wrapper a function,
+  # since the game reaches it only through a pointer.
+  "tc2_fn_104730@0x00104730",
+  # [tc2] 2026-11-27, the sweep the user chose after the final-stage freeze (0x104730 above): every function the game
+  # can reach only through a pointer, by tools\pointer_sweep.py (class A): a pointer to an unregistered .text address,
+  # held in a data table beside other code addresses or built in code (lui + addiu/ori), whose code follows an
+  # unconditional jump and its delay slot (jr ra, a tail call j / jr, up to three nops of padding, so the code before
+  # cannot run into it) and reads no undefined register (v0/v1, t4-t9, s0-s7) before setting it. Left out: switch
+  # targets the recompiler resolves inside their function, and anything that is not code. A first pass also took
+  # addresses in gaps and at prologues: 14 of those were sizes in sound and file records, in the middle of real code,
+  # and the entries split it, so ps2_recomp dropped four delay slots and left 19 branches landing on no registered
+  # address (tools\split_check.py). An entry inside a function Ghidra made becomes a resume point of that function
+  # and splits nothing. 0x1b8880 was seen missing on 2026-11-16.
+  "tc2_ptr_1000c0@0x001000C0",
+  "tc2_ptr_1056b8@0x001056B8",
+  "tc2_ptr_120230@0x00120230",
+  "tc2_ptr_13f908@0x0013F908",
+  "tc2_ptr_140014@0x00140014",
+  "tc2_ptr_147288@0x00147288",
+  "tc2_ptr_1472d8@0x001472D8",
+  "tc2_ptr_147338@0x00147338",
+  "tc2_ptr_151778@0x00151778",
+  "tc2_ptr_151998@0x00151998",
+  "tc2_ptr_1519b0@0x001519B0",
+  "tc2_ptr_1519c8@0x001519C8",
+  "tc2_ptr_1519e0@0x001519E0",
+  "tc2_ptr_1519f8@0x001519F8",
+  "tc2_ptr_151dc0@0x00151DC0",
+  "tc2_ptr_151e48@0x00151E48",
+  "tc2_ptr_151e70@0x00151E70",
+  "tc2_ptr_151ef8@0x00151EF8",
+  "tc2_ptr_151f78@0x00151F78",
+  "tc2_ptr_151ff8@0x00151FF8",
+  "tc2_ptr_152490@0x00152490",
+  "tc2_ptr_152600@0x00152600",
+  "tc2_ptr_152648@0x00152648",
+  "tc2_ptr_1526d8@0x001526D8",
+  "tc2_ptr_152720@0x00152720",
+  "tc2_ptr_152768@0x00152768",
+  "tc2_ptr_1528e0@0x001528E0",
+  "tc2_ptr_152900@0x00152900",
+  "tc2_ptr_152920@0x00152920",
+  "tc2_ptr_152d90@0x00152D90",
+  "tc2_ptr_152db0@0x00152DB0",
+  "tc2_ptr_152dd0@0x00152DD0",
+  "tc2_ptr_152df0@0x00152DF0",
+  "tc2_ptr_152e50@0x00152E50",
+  "tc2_ptr_153178@0x00153178",
+  "tc2_ptr_153318@0x00153318",
+  "tc2_ptr_1534b8@0x001534B8",
+  "tc2_ptr_1535c0@0x001535C0",
+  "tc2_ptr_1535d8@0x001535D8",
+  "tc2_ptr_153600@0x00153600",
+  "tc2_ptr_153630@0x00153630",
+  "tc2_ptr_153660@0x00153660",
+  "tc2_ptr_153690@0x00153690",
+  "tc2_ptr_183da8@0x00183DA8",
+  "tc2_ptr_184348@0x00184348",
+  "tc2_ptr_184450@0x00184450",
+  "tc2_ptr_1a48a8@0x001A48A8",
+  "tc2_ptr_1a48d8@0x001A48D8",
+  "tc2_ptr_1a4900@0x001A4900",
+  "tc2_ptr_1a4928@0x001A4928",
+  "tc2_ptr_1a4950@0x001A4950",
+  "tc2_ptr_1a60f8@0x001A60F8",
+  "tc2_ptr_1aee90@0x001AEE90",
+  "tc2_ptr_1aee98@0x001AEE98",
+  "tc2_ptr_1af230@0x001AF230",
+  "tc2_ptr_1af338@0x001AF338",
+  "tc2_ptr_1af340@0x001AF340",
+  "tc2_ptr_1b0480@0x001B0480",
+  "tc2_ptr_1b8880@0x001B8880",
+  "tc2_ptr_240fd0@0x00240FD0",
+  "tc2_ptr_249c28@0x00249C28",
+  "tc2_ptr_24b2e8@0x0024B2E8",
+  # [tc2] 2026-11-27: branches that land a few instructions into an entry_ piece (code Ghidra left outside any
+  # function, compiled piece by piece). ps2_recomp registers a branch target in another function as a resume point
+  # of that function, but not when that function is an entry_ piece, so these branches reach no registered address
+  # and the game thread would stop (tools\split_check.py, "cross"; not seen in play): caseD_10 (0x17E970-0x17E9A8)
+  # and entry_241a00 (0x241A84, 0x241A94) skip the store at a join (the same code twice), and 0x249CDC and 0x24B3AC
+  # branch to their function's own jr ra.
+  "tc2_join_17ea18@0x0017EA18",
+  "tc2_join_241b04@0x00241B04",
+  "tc2_ret_249d88@0x00249D88",
+  "tc2_ret_24b480@0x0024B480",
+]
+skip = [
+]
+
+# Instruction patches (address -> replacement word), applied by the recompiler:
+# [[patches]]
+# address = "0x00123456"
+# value = "0x00000000"

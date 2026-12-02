@@ -1,0 +1,301 @@
+diff --git a/pcsx2/GS/GS.cpp b/pcsx2/GS/GS.cpp
+index 280d67797..94120cce4 100644
+--- a/pcsx2/GS/GS.cpp
++++ b/pcsx2/GS/GS.cpp
+@@ -543,6 +543,25 @@ bool GSReadLocalMemoryChecked(u8* mem, u32 byte_count, u64 BITBLITBUF, u64 TRXPO
+ 		mem, byte_count, GIFRegBITBLTBUF{BITBLITBUF}, GIFRegTRXPOS{TRXPOS}, GIFRegTRXREG{TRXREG});
+ }
+ 
++// RRV GS-bridge extension (tc3-pcsx2-async-read.patch); see GSState::RrvReadLocalMemoryBegin.
++u32 GSReadLocalMemoryBegin(u32 byte_count, u64 BITBLITBUF, u64 TRXPOS, u64 TRXREG, bool* on_gpu)
++{
++	if (on_gpu)
++		*on_gpu = false;
++	if (!g_gs_renderer)
++		return 0;
++	GSSyncRasterizer();
++	return g_gs_renderer->RrvReadLocalMemoryBegin(
++		byte_count, GIFRegBITBLTBUF{BITBLITBUF}, GIFRegTRXPOS{TRXPOS}, GIFRegTRXREG{TRXREG}, on_gpu);
++}
++
++bool GSReadLocalMemoryCollect(u32 ticket, u8* mem, u32 byte_count)
++{
++	if (!g_gs_renderer || !mem)
++		return false;
++	return g_gs_renderer->RrvReadLocalMemoryCollect(ticket, mem, byte_count);
++}
++
+ bool GSSnapshotLocalMemory(u8* mem, u32 size)
+ {
+ 	if (!g_gs_renderer || !mem || size != GSLocalMemory::m_vmsize)
+diff --git a/pcsx2/GS/GS.h b/pcsx2/GS/GS.h
+index f511d6f17..38a23504a 100644
+--- a/pcsx2/GS/GS.h
++++ b/pcsx2/GS/GS.h
+@@ -69,6 +69,10 @@ void GSReadLocalMemoryUnsync(u8* mem, u32 qwc, u64 BITBLITBUF, u64 TRXPOS, u64 T
+ // RRV GS-bridge extension: validate and consume one already-issued native
+ // local-to-host transaction. The GSState transfer cursor remains authoritative.
+ bool GSReadLocalMemoryChecked(u8* mem, u32 byte_count, u64 BITBLITBUF, u64 TRXPOS, u64 TRXREG);
++// RRV GS-bridge extension (tc3-pcsx2-async-read.patch): the same transaction, started without waiting for the GPU
++// (a ticket, 0 = refused; on_gpu: the block is being copied on the GPU) and collected later.
++u32 GSReadLocalMemoryBegin(u32 byte_count, u64 BITBLITBUF, u64 TRXPOS, u64 TRXREG, bool* on_gpu);
++bool GSReadLocalMemoryCollect(u32 ticket, u8* mem, u32 byte_count);
+ // RRV GS-bridge extension: synchronous full 4 MiB GS local-memory transfer.
+ // Callers serialize these with all GIF/CRTC work; restoring invalidates cached
+ // renderer surfaces before they can be sampled again.
+diff --git a/pcsx2/GS/GSState.cpp b/pcsx2/GS/GSState.cpp
+index 5886f69e4..042623ead 100644
+--- a/pcsx2/GS/GSState.cpp
++++ b/pcsx2/GS/GSState.cpp
+@@ -3139,6 +3139,99 @@ bool GSState::RrvReadLocalMemoryChecked(u8* mem, u32 byte_count, GIFRegBITBLTBUF
+ 	return m_env.TRXDIR.XDIR == 1;
+ }
+ 
++// RRV GS-bridge extension (tc3-pcsx2-async-read.patch). RrvReadLocalMemoryChecked's read waits for the GPU to finish
++// everything drawn so far (the target's download: a copy, then Flush and Map), mid-frame. Here, for the common case,
++// the copy is recorded and the wait is left to the collect, by which time it is over. Local memory and the target's
++// bookkeeping stay as they were, as if no read had happened: the caller only wants the pixels.
++u32 GSState::RrvReadLocalMemoryBegin(u32 byte_count, GIFRegBITBLTBUF BITBLTBUF, GIFRegTRXPOS TRXPOS,
++	GIFRegTRXREG TRXREG, bool* on_gpu)
++{
++	if (on_gpu)
++		*on_gpu = false;
++	// The checked read's descriptor checks, for a transfer nobody has read from yet.
++	constexpr u64 bitbltbuf_mask = 0x3fffull | (0x3full << 16) | (0x3full << 24) |
++		(0x3fffull << 32) | (0x3full << 48) | (0x3full << 56);
++	constexpr u64 trxpos_mask = 0x7ffull | (0x7ffull << 16) | (0x7ffull << 32) |
++		(0x7ffull << 48) | (0x3ull << 59);
++	constexpr u64 trxreg_mask = 0xfffull | (0xfffull << 32);
++	const auto descriptor_matches = [](u64 actual, u64 expected, u64 mask) {
++		return ((actual ^ expected) & mask) == 0;
++	};
++	if (byte_count == 0 || m_env.TRXDIR.XDIR != 1 || m_tr.write || m_tr.total != 0 || m_tr.start != 0 ||
++		m_tr.end != 0 ||
++		!descriptor_matches(BITBLTBUF.U64, m_tr.m_blit.U64, bitbltbuf_mask) ||
++		!descriptor_matches(TRXPOS.U64, m_tr.m_pos.U64, trxpos_mask) ||
++		!descriptor_matches(TRXREG.U64, m_tr.m_reg.U64, trxreg_mask) ||
++		!descriptor_matches(m_env.BITBLTBUF.U64, m_tr.m_blit.U64, bitbltbuf_mask) ||
++		!descriptor_matches(m_env.TRXPOS.U64, m_tr.m_pos.U64, trxpos_mask) ||
++		!descriptor_matches(m_env.TRXREG.U64, m_tr.m_reg.U64, trxreg_mask))
++	{
++		return 0;
++	}
++	const u32 w = m_tr.m_reg.RRW;
++	const u32 h = m_tr.m_reg.RRH;
++	const u16 trbpp = GSLocalMemory::m_psm[m_tr.m_blit.SPSM].trbpp;
++	if (w == 0 || h == 0 || trbpp == 0 || m_tr.m_blit.SPSM == PSMT4)
++		return 0;
++	const u64 transfer_bytes = (static_cast<u64>(w) * h * trbpp + 7u) >> 3;
++	if (byte_count != transfer_bytes || transfer_bytes > GSLocalMemory::m_vmsize)
++		return 0;
++
++	u32 slot = RRV_ASYNC_READS;
++	for (u32 i = 0; i < RRV_ASYNC_READS; i++)
++	{
++		if (!m_rrv_async[i].busy)
++		{
++			slot = i;
++			break;
++		}
++	}
++	if (slot == RRV_ASYNC_READS)
++		return 0;
++	RrvAsyncRead& s = m_rrv_async[slot];
++
++	const GSVector4i r(m_tr.m_pos.SSAX, m_tr.m_pos.SSAY, m_tr.m_pos.SSAX + w, m_tr.m_pos.SSAY + h);
++	// The queued draws that touch the block go to the renderer first, as InitReadFIFO's do.
++	CheckWriteOverlap(false, true);
++	if (m_tr.m_blit.SPSM == PSMCT32 && RrvAsyncReadStart(slot, m_tr.m_blit, r))
++	{
++		m_env.TRXDIR.XDIR = 3; // the transfer is over for the GS; the pixels come from the GPU copy
++		s.gpu = true;
++	}
++	else
++	{
++		s.cpu.resize((static_cast<size_t>(byte_count) + 15u) & ~static_cast<size_t>(15u));
++		if (!RrvReadLocalMemoryChecked(s.cpu.data(), byte_count, BITBLTBUF, TRXPOS, TRXREG))
++			return 0;
++		s.gpu = false;
++	}
++	s.busy = true;
++	s.bytes = byte_count;
++	s.w = w;
++	s.h = h;
++	s.generation = (s.generation + 1) & 0x0FFFFFFFu;
++	if (on_gpu)
++		*on_gpu = s.gpu;
++	return (s.generation << 4) | (slot + 1); // never 0
++}
++
++bool GSState::RrvReadLocalMemoryCollect(u32 ticket, u8* mem, u32 byte_count)
++{
++	const u32 slot = (ticket & 15u) - 1u;
++	if (!mem || slot >= RRV_ASYNC_READS)
++		return false;
++	RrvAsyncRead& s = m_rrv_async[slot];
++	if (!s.busy || (ticket >> 4) != s.generation || byte_count != s.bytes)
++		return false;
++	s.busy = false;
++	if (!s.gpu)
++	{
++		std::memcpy(mem, s.cpu.data(), byte_count);
++		return true;
++	}
++	return RrvAsyncReadFetch(slot, mem, s.w, s.h);
++}
++
+ void GSState::Move()
+ {
+ 	// ffxii uses this to move the top/bottom of the scrolling menus offscreen and then blends them back over the text to create a shading effect
+diff --git a/pcsx2/GS/GSState.h b/pcsx2/GS/GSState.h
+index 21963fd40..0938cc36a 100644
+--- a/pcsx2/GS/GSState.h
++++ b/pcsx2/GS/GSState.h
+@@ -544,6 +544,25 @@ public:
+ 	// transfer armed by GIFRegHandlerTRXDIR; it owns no bridge-side cursor.
+ 	bool RrvReadLocalMemoryChecked(u8* mem, u32 byte_count, GIFRegBITBLTBUF BITBLTBUF,
+ 		GIFRegTRXPOS TRXPOS, GIFRegTRXREG TRXREG);
++	// RRV GS-bridge extension (tc3-pcsx2-async-read.patch): the same live transfer, whole and still unread, started
++	// without waiting for the GPU. When the renderer can copy the block on the GPU (RrvAsyncReadStart), the copy is
++	// recorded at this point of the GIF stream, the transfer is over for the GS, and RrvReadLocalMemoryCollect fetches
++	// the pixels later (a field later the GPU has passed the copy, so nothing waits). Otherwise the pixels are read now,
++	// exactly as RrvReadLocalMemoryChecked reads them, and kept for the collect. Returns a ticket, 0 when refused.
++	u32 RrvReadLocalMemoryBegin(u32 byte_count, GIFRegBITBLTBUF BITBLTBUF, GIFRegTRXPOS TRXPOS,
++		GIFRegTRXREG TRXREG, bool* on_gpu);
++	bool RrvReadLocalMemoryCollect(u32 ticket, u8* mem, u32 byte_count);
++	// The renderer's part: record a GPU copy of block r into slot `slot` (false: it cannot), and fetch it later.
++	virtual bool RrvAsyncReadStart(u32 slot, const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r) { return false; }
++	virtual bool RrvAsyncReadFetch(u32 slot, u8* mem, u32 w, u32 h) { return false; }
++	struct RrvAsyncRead
++	{
++		std::vector<u8> cpu; // the pixels, when they were read from local memory at the start
++		u32 generation = 0, bytes = 0, w = 0, h = 0;
++		bool busy = false, gpu = false;
++	};
++	static constexpr u32 RRV_ASYNC_READS = 8;
++	RrvAsyncRead m_rrv_async[RRV_ASYNC_READS];
+ 	template<int index> void Transfer(const u8* mem, u32 size);
+ 	int Freeze(freezeData* fd, bool sizeonly);
+ 	int Defrost(const freezeData* fd);
+diff --git a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+index da3bca82d..8253a5e78 100644
+--- a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
++++ b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+@@ -2360,6 +2360,17 @@ void GSRendererHW::InvalidateLocalMem(const GIFRegBITBLTBUF& BITBLTBUF, const GS
+ 	}
+ }
+ 
++// RRV GS-bridge extension (tc3-pcsx2-async-read.patch): see GSTextureCache::RrvAsyncReadStart.
++bool GSRendererHW::RrvAsyncReadStart(u32 slot, const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r)
++{
++	return g_texture_cache->RrvAsyncReadStart(slot, BITBLTBUF.SBP, BITBLTBUF.SBW, BITBLTBUF.SPSM, r);
++}
++
++bool GSRendererHW::RrvAsyncReadFetch(u32 slot, u8* mem, u32 w, u32 h)
++{
++	return g_texture_cache->RrvAsyncReadFetch(slot, mem, w, h);
++}
++
+ void GSRendererHW::Move()
+ {
+ 	if (m_mv && m_mv(*this))
+diff --git a/pcsx2/GS/Renderers/HW/GSRendererHW.h b/pcsx2/GS/Renderers/HW/GSRendererHW.h
+index dacfc6b13..466103f35 100644
+--- a/pcsx2/GS/Renderers/HW/GSRendererHW.h
++++ b/pcsx2/GS/Renderers/HW/GSRendererHW.h
+@@ -390,6 +390,9 @@ public:
+ 	void InvalidateVideoMem(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r) override;
+ 	void InvalidateLocalMem(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r, bool clut = false) override;
+ 	void Move() override;
++	// RRV GS-bridge extension (tc3-pcsx2-async-read.patch): GSState::RrvReadLocalMemoryBegin's GPU copy.
++	bool RrvAsyncReadStart(u32 slot, const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r) override;
++	bool RrvAsyncReadFetch(u32 slot, u8* mem, u32 w, u32 h) override;
+ 	void Draw() override;
+ 
+ 	void PurgeTextureCache(bool sources, bool targets, bool hash_cache) override;
+diff --git a/pcsx2/GS/Renderers/HW/GSTextureCache.cpp b/pcsx2/GS/Renderers/HW/GSTextureCache.cpp
+index 6f1c77ced..a40cb3698 100644
+--- a/pcsx2/GS/Renderers/HW/GSTextureCache.cpp
++++ b/pcsx2/GS/Renderers/HW/GSTextureCache.cpp
+@@ -7526,6 +7526,57 @@ void GSTextureCache::Read(Target* t, const GSVector4i& r)
+ 	dltex->get()->Unmap();
+ }
+ 
++// RRV GS-bridge extension (tc3-pcsx2-async-read.patch). Read(Target*) above records the copy and then waits for the
++// GPU to finish everything drawn so far (Flush, Map). Here the copy is recorded the same way and the wait is left to
++// Fetch. Only the simple case: a colour target at the read's own block pointer, width and 32-bit format, holding the
++// whole block with RGB and alpha valid and no CPU upload over it still to apply; anything else returns false and the
++// caller reads the usual way. Local memory and the target's bookkeeping are left alone: the caller only wants pixels.
++bool GSTextureCache::RrvAsyncReadStart(u32 slot, u32 bp, u32 bw, u32 psm, const GSVector4i& r)
++{
++	if (slot >= std::size(m_rrv_async_download) || psm != PSMCT32 || r.rempty())
++		return false;
++	for (Target* t : m_dst[RenderTarget]) // most recently used first
++	{
++		if (t->m_TEX0.TBP0 != bp)
++			continue;
++		if (t->m_TEX0.TBW != bw || t->m_TEX0.PSM != PSMCT32 || !t->m_valid_rgb || !t->m_valid_alpha_low ||
++			!t->m_valid_alpha_high || !r.rintersect(t->m_valid).eq(r))
++			return false;
++		if (!t->m_dirty.empty() && !t->m_dirty.GetTotalRect(t->m_TEX0, t->m_unscaled_size).rintersect(r).rempty())
++			return false;
++
++		const GSVector4i drc(0, 0, r.width(), r.height());
++		std::unique_ptr<GSDownloadTexture>& dl = m_rrv_async_download[slot];
++		if (!PrepareDownloadTexture(drc.z, drc.w, GSTexture::Format::Color, &dl) || !dl)
++			return false;
++		const ShaderConvert ps_shader = t->m_rt_alpha_scale ? ShaderConvert::RTA_DECORRECTION : ShaderConvert::COPY;
++		if (t->m_scale == 1.0f && ps_shader == ShaderConvert::COPY)
++		{
++			dl->CopyFromTexture(drc, t->m_texture, r, 0, true);
++		}
++		else
++		{
++			GSTexture* tmp = g_gs_device->CreateRenderTarget(drc.z, drc.w, GSTexture::Format::Color, false);
++			if (!tmp)
++				return false;
++			const GSVector4 src(GSVector4(r) * GSVector4(t->m_scale) / GSVector4(t->m_texture->GetSize()).xyxy());
++			g_gs_device->StretchRect(t->m_texture, src, tmp, GSVector4(drc), ps_shader, Nearest);
++			dl->CopyFromTexture(drc, tmp, drc, 0, true);
++			g_gs_device->Recycle(tmp);
++		}
++		return true;
++	}
++	return false;
++}
++
++bool GSTextureCache::RrvAsyncReadFetch(u32 slot, u8* mem, u32 w, u32 h)
++{
++	if (slot >= std::size(m_rrv_async_download) || !m_rrv_async_download[slot] || !mem)
++		return false;
++	// ReadTexels flushes first: at once when the GPU has passed the copy, else it waits for it.
++	return m_rrv_async_download[slot]->ReadTexels(GSVector4i(0, 0, static_cast<int>(w), static_cast<int>(h)), mem, w * 4u);
++}
++
+ void GSTextureCache::Read(Source* t, const GSVector4i& r)
+ {
+ 	if (r.rempty())
+diff --git a/pcsx2/GS/Renderers/HW/GSTextureCache.h b/pcsx2/GS/Renderers/HW/GSTextureCache.h
+index 485b1daaa..501b50a8a 100644
+--- a/pcsx2/GS/Renderers/HW/GSTextureCache.h
++++ b/pcsx2/GS/Renderers/HW/GSTextureCache.h
+@@ -460,6 +460,7 @@ protected:
+ 	std::unique_ptr<GSDownloadTexture> m_color_download_texture;
+ 	std::unique_ptr<GSDownloadTexture> m_uint16_download_texture;
+ 	std::unique_ptr<GSDownloadTexture> m_uint32_download_texture;
++	std::unique_ptr<GSDownloadTexture> m_rrv_async_download[8]; // RRV async reads (tc3-pcsx2-async-read.patch)
+ 
+ 	Source* CreateSource(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, const GIFRegCLAMP& CLAMP, Target* t, int x_offset, int y_offset, const GSVector2i* lod, const GSVector4i* src_range, GSTexture* gpu_clut, SourceRegion region, bool force_temporary = false);
+ 
+@@ -514,6 +515,11 @@ public:
+ 
+ 	void Read(Target* t, const GSVector4i& r);
+ 	void Read(Source* t, const GSVector4i& r);
++	// RRV GS-bridge extension (tc3-pcsx2-async-read.patch): Read(Target*)'s copy of one block of a colour target,
++	// recorded without waiting for the GPU (Start; false when this is not the simple case it handles), and the
++	// pixels fetched later (Fetch: a field later the GPU has passed the copy, so it does not wait).
++	bool RrvAsyncReadStart(u32 slot, u32 bp, u32 bw, u32 psm, const GSVector4i& r);
++	bool RrvAsyncReadFetch(u32 slot, u8* mem, u32 w, u32 h);
+ 	void RemoveAll(bool sources, bool targets, bool hash_cache);
+ 	void ReadbackAll();
+ 	static void AddDirtyRectTarget(Target* target, GSVector4i rect, u32 psm, u32 bw, RGBAMask rgba, bool req_linear = false);

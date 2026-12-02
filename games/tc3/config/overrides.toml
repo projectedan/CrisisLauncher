@@ -1,0 +1,102 @@
+# Hand-made adjustments merged by tools/make_config.py into config/tc3.toml.
+# Every entry says why. Selectors are "name@0xADDRESS" (the function's start in SLUS_206.45).
+
+# SDK functions to recompile from the game instead of binding to a runtime handler.
+drop_stubs = [
+  # Upstream sceGsSetDefClear is a no-op; use the game SDK copy to build the clear GIF packet.
+  "sceGsSetDefClear@0x002654D0",
+]
+
+# Extra bindings to runtime handlers (handler@address), including ret0 / ret1 / reta0 for triage.
+stubs = [
+  # libloadfile's sceSifFreeIopHeap (2026-11-28, found in Time Crisis II), between sceSifAllocIopHeap 0x261D78 and
+  # sceSifLoadIopHeap 0x261F00; the analyzer missed it. Its recompiled copy asks the console's IOP heap server
+  # (function 2), which the runtime does not have (the allocation is the runtime's own handler), so nothing the game
+  # freed was ever given back: every sound bank's transfer buffer stayed, and a long session ran the IOP heap dry
+  # (Time Crisis II after a whole campaign: "[iop] heap full", a black screen after the initials).
+  "sceSifFreeIopHeap@0x00261E68",
+  # libcdvd's sceCdDiskReady (strings "DiskReady 0", "Libcdvd bind err CdDiskReady"); the analyzer missed it.
+  # Recompiled, it binds cdvdfsv's S-command server 0x8000059A, which the runtime doesn't have, and retries forever:
+  # boot 3 sat in its delay loop at 0x2641c8. The runtime's handler reports the disc ready. (GTA VCS did the same.)
+  "sceCdDiskReady@0x00264128",
+  # FUN_00238630 creates and starts the i.LINK link-play receive thread (entry 0x238400, priority 90, above the
+  # main thread's 100). Its receive is a blocking sceSifCallRpc to ILSOCK; on a PS2 with no cable it sleeps there.
+  # Here i.LINK fails to start (sce1394Initialize failed), the RPC returns at once, and the thread retried forever,
+  # starving the main thread (boot 5: thread 2 running, thread 1 ready at 0x2386a8). Not starting it is a PS2 with
+  # no link cable, the only state a PC can have. Remove if link play is ever rebuilt over the network.
+  "ret0@0x00238630",
+  # libmpeg's sceMpegIsEnd (`return mpeg->sys->isEnd`, between sceMpegGetDecodeMode and sceMpegReset); the analyzer
+  # missed it. Recompiled, it read libmpeg's internal block, which the runtime's MPEG stubs never fill, so it always
+  # said "not ended" and the opening's clip sequencer (FUN_00167300) never moved to the next clip (frozen picture).
+  "sceMpegIsEnd@0x0026DCC0",
+]
+
+# Ghidra label records outside any function that are data, not code (they decode into unhandled instructions;
+# found by the recompile of 2026-11-09, counts below). make_config.py leaves them out of the function map.
+not_code = [
+  "entry_002f6194",  # 2707 unhandled instructions
+  "entry_0030f440",  # 113
+  "entry_0030fd74",  # 381
+  "entry_0031568c",  # 846
+  "entry_0031e750",  # 428
+  "entry_00320e50",  # 3400
+  "entry_00339750",  # 467
+  "entry_003415a0",  # 1037
+  "entry_0034f200",  # 434
+  "entry_003580f4",  # 43
+  "entry_003592b0",  # 3
+  "entry_00359358",  # 20715
+  "entry_003c0640",  # 248
+  "entry_003c24e0",  # 581
+  "entry_003c74f8",  # 12
+  "entry_003c7bd0",  # 1633
+  "entry_003e1500",  # 3930
+  "entry_00437ea0",  # 124
+  "entry_00438c80",  # 316
+]
+
+# Extra entry points and functions to skip.
+entry_points = [
+  # [2026-11-24] Cases 17-24 of FUN_001223D0's switch on [gp-0x7594] (25 cases, table 0x3C0030, jr at 0x122464):
+  # each sets s0 and branches to the shared end. The recompiler emitted only cases 0-12 at the jr (13-16 came through
+  # as registered entries), so these eight had no recompiled place to jump to and would stop the game thread as Time
+  # Crisis II's stage 2 machine gun did. Not yet hit in play. Found by E:\Download\Porting\tools\jumptable_scan.py.
+  "tc3_case_122538@0x00122538",
+  "tc3_case_122544@0x00122544",
+  "tc3_case_122550@0x00122550",
+  "tc3_case_12255c@0x0012255C",
+  "tc3_case_122568@0x00122568",
+  "tc3_case_122574@0x00122574",
+  "tc3_case_122580@0x00122580",
+  "tc3_case_12258c@0x0012258C",
+  # Actor callback reached in later attract shot: JALR18E49C ->10A2A0. Leaf in unanalysed gap; ends10A2E0.
+  "tc3_actor_callback_10a2a0@0x0010A2A0",
+  # State 0x4A of the game's state table at 0x3102C0 (called through jalr at 0x140d30): sets the state to 0x21.
+  # Ghidra lumped it into entry_001000c0 (the ExitThread wrapper before it), so nothing registered 0x1000d0
+  # (boot 6: missing-target IndirectCall 0x140d30 -> 0x1000d0). The table's other 73 states are function starts.
+  "tc3_state_4a@0x001000D0",
+  # Leaf function in the gap between FUN_00179fe0 (ends 0x17A27C) and FUN_0017a2c0, found by nobody. Called through
+  # a function pointer (jalr at 0x17AF7C) right after the title screen: missing-target IndirectCall 0x17af7c ->
+  # 0x17a280, after which the game drew nothing (gscap_title2, 2026-11-09). 13 instructions, ends jr ra at 0x17A2AC.
+  "tc3_fn_17a280@0x0017A280",
+  # [2026-11-27] Functions reached only through a pointer that nothing registered, found by Time Crisis II's pointer
+  # sweep (tools\pointer_sweep.py, checked with tools\split_check.py; see PS2-PLAYBOOK). Each follows a `jr ra` and
+  # padding. 0x175C50: an empty callback (`jr ra`) in the table at 0x3C6274. 0x19F590 and 0x24D670: beside known
+  # functions in callback records at 0x43A704 and 0x3FB270. 0x22F2D0, 0x22F4E0, 0x233460: message-packing callbacks
+  # handed to a send call (at 0x1094C4/0x124E9C, 0x1B467C, 0x1B4AE8), as Time Crisis II's 0x1B0480. A call to any of
+  # them would have stopped its thread on a missing target; none was seen in the logs so far. The sweep's other
+  # candidate, 0x1BA048, is a padding nop.
+  "tc3_ptr_175c50@0x00175C50",
+  "tc3_ptr_19f590@0x0019F590",
+  "tc3_ptr_22f2d0@0x0022F2D0",
+  "tc3_ptr_22f4e0@0x0022F4E0",
+  "tc3_ptr_233460@0x00233460",
+  "tc3_ptr_24d670@0x0024D670",
+]
+skip = [
+]
+
+# Instruction patches (address -> replacement word), applied by the recompiler:
+# [[patches]]
+# address = "0x00123456"
+# value = "0x00000000"

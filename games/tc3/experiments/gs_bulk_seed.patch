@@ -1,0 +1,132 @@
+diff --git a/third_party/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/third_party/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+--- a/third_party/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
++++ b/third_party/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+@@ -6,6 +6,7 @@
+ #include <array>
+ #include <mutex>
+ #include <vector>
++#include <span>
+ 
+ class GSCpuBackend final : public GSRasterBackend
+ {
+@@ -29,6 +30,9 @@
+     uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override;
+ 
+     uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override;
++    // [tc3-recomp] Same decoding as ReadVram, one lock for a complete strided region.
++    void ReadVramRegion(uint32_t psm,uint32_t base,uint32_t bw,uint32_t width,uint32_t height,
++                        std::span<uint8_t> destination,size_t pixelStride=4) const;
+     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override;
+     void SnapshotVram(std::vector<uint8_t> &out) const override;
+     GSTransferSnapshot GetTransferSnapshot() const override;
+diff --git a/third_party/PS2Recomp/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/third_party/PS2Recomp/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+--- a/third_party/PS2Recomp/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/third_party/PS2Recomp/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -663,6 +663,21 @@
+     if (!m_vram)
+         return 0u;
+     return m_readVramFuncs[psm & 0x3Fu](m_vram, base, bw, x, y);
++}
++
++void GSCpuBackend::ReadVramRegion(uint32_t psm,uint32_t base,uint32_t bw,uint32_t width,uint32_t height,
++                                 std::span<uint8_t> destination,size_t pixelStride) const
++{
++    const uint64_t count=uint64_t(width)*height;
++    if(!count)return;
++    if(pixelStride<4 || destination.size()<4 || count-1>(destination.size()-4)/pixelStride)
++        throw std::runtime_error("GS read region destination too small");
++    std::lock_guard<std::mutex> lock(m_mutex);
++    size_t at=0;
++    for(uint32_t y=0;y<height;++y)for(uint32_t x=0;x<width;++x,at+=pixelStride) {
++        const uint32_t value=ReadVramUnlocked(psm,base,bw,x,y);
++        std::memcpy(destination.data()+at,&value,4);
++    }
+ }
+ 
+ uint32_t GSCpuBackend::ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y)
+diff --git a/src/gs/gs_packet_backend.cpp b/src/gs/gs_packet_backend.cpp
+--- a/src/gs/gs_packet_backend.cpp
++++ b/src/gs/gs_packet_backend.cpp
+@@ -8,6 +8,7 @@
+ #include <map>
+ #include <unordered_map>
+ #include <stdexcept>
++#include <cstdlib>
+ namespace tc3::gs {
+ using namespace tc3::rhi;
+ static auto pagesFor=[](uint32_t psm,uint32_t base,uint32_t bw,uint32_t x,uint32_t y,uint32_t w,uint32_t h) {
+@@ -235,6 +236,21 @@
+ void PacketBackend::SnapshotVram(std::vector<uint8_t>& out) const {impl_->memory.SnapshotVram(out);}GSTransferSnapshot PacketBackend::GetTransferSnapshot() const {return impl_->memory.GetTransferSnapshot();}
+ GsRuntimeConfig PacketBackend::RuntimeConfig(const std::string& shaders) const {const auto& x=*impl_;GsRuntimeConfig c;c.width=x.profile.width;c.height=x.profile.height;c.framebufferBanks=x.profile.banks.size();c.shaderDirectory=shaders;
+     const size_t pixels=size_t(c.width)*c.height;c.initialPixels.resize(pixels*c.framebufferBanks+128*128);
++    static const bool bulk=[] {const char* p=std::getenv("TC3_GS_BULK_SEED");return p&&p[0]=='1';}();
++    if(bulk) {
++        for(uint32_t bank=0;bank<c.framebufferBanks;++bank) {
++            const auto& frame=x.profile.banks[bank];
++            auto bytes=std::span<uint8_t>(reinterpret_cast<uint8_t*>(c.initialPixels.data()+bank*pixels),pixels*sizeof(GsTestPixel));
++            x.memory.ReadVramRegion(frame.psm,frame.fbp*32,frame.fbw,c.width,c.height,bytes,sizeof(GsTestPixel));
++            for(uint32_t layer=0;layer<x.profile.depths.size();++layer) {
++                const auto& z=x.profile.depths[layer];
++                x.memory.ReadVramRegion(z.psm,z.zbp*32,frame.fbw,c.width,c.height,bytes.subspan((layer+1)*4),sizeof(GsTestPixel));
++            }
++        }
++        auto bytes=std::span<uint8_t>(reinterpret_cast<uint8_t*>(c.initialPixels.data()+pixels*c.framebufferBanks),128*128*sizeof(GsTestPixel));
++        x.memory.ReadVramRegion(GS_PSM_CT32,6720,x.profile.shadowStride,128,128,bytes,sizeof(GsTestPixel));
++        return c;
++    }
+     for(uint32_t bank=0;bank<c.framebufferBanks;++bank) {const auto& frame=x.profile.banks[bank];for(uint32_t y=0;y<c.height;++y) for(uint32_t xx=0;xx<c.width;++xx) {auto& pixel=c.initialPixels[bank*pixels+y*c.width+xx];pixel[0]=x.memory.ReadVram(frame.psm,frame.fbp*32,frame.fbw,xx,y);
+         for(uint32_t layer=0;layer<x.profile.depths.size();++layer) {const auto& z=x.profile.depths[layer];pixel[layer+1]=x.memory.ReadVram(z.psm,z.zbp*32,frame.fbw,xx,y);}}}
+     for(uint32_t y=0;y<128;++y) for(uint32_t xx=0;xx<128;++xx) c.initialPixels[pixels*c.framebufferBanks+y*128+xx][0]=x.memory.ReadVram(GS_PSM_CT32,6720,x.profile.shadowStride,xx,y);
+diff --git a/tools/test_gs_bulk_read.cpp b/tools/test_gs_bulk_read.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/test_gs_bulk_read.cpp
+@@ -0,0 +1,31 @@
++#include "runtime/gs/gs_cpu_backend.h"
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <stdexcept>
++#include <vector>
++int main() {
++    std::vector<uint8_t> vram(4u<<20);uint32_t random=0x483b19a1;
++    for(size_t i=0;i<vram.size();i+=4){random^=random<<13;random^=random>>17;random^=random<<5;std::memcpy(vram.data()+i,&random,4);}
++    GSCpuBackend memory;memory.Initialize(vram.data(),uint32_t(vram.size()));unsigned checks=0;
++    for(unsigned psm:{0u,1u,2u,10u,19u,20u,27u,36u,44u,48u,49u,50u,58u})
++    for(unsigned base:{0u,2240u,14112u})for(unsigned stride:{4u,7u,20u}) {
++        constexpr unsigned w=71,h=39;std::vector<uint8_t> scalar(w*h*stride+13,0xa5),bulk=scalar;
++        for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){auto v=memory.ReadVram(psm,base,10,x,y);std::memcpy(scalar.data()+3+(y*w+x)*stride,&v,4);}
++        memory.ReadVramRegion(psm,base,10,w,h,std::span(bulk).subspan(3),stride);
++        if(scalar!=bulk)throw std::runtime_error("bulk GS read differed");++checks;
++    }
++    std::vector<uint8_t> output(8,0xa5);const auto before=output;
++    try {memory.ReadVramRegion(0,0,10,2,1,output,8);return 2;}catch(const std::runtime_error&){}
++    if(output!=before)return 3;
++    constexpr unsigned w=640,h=448;std::vector<uint8_t> scalar(w*h*20),bulk=scalar;
++    double scalarMs=0,bulkMs=0;unsigned rounds=8;
++    auto run=[&](bool batch){auto begin=std::chrono::steady_clock::now();for(unsigned layer=0;layer<5;++layer) {
++        auto& bytes=batch?bulk:scalar;
++        if(batch)memory.ReadVramRegion(layer?49:0,layer?4480:0,10,w,h,std::span(bytes).subspan(layer*4),20);
++        else for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){auto v=memory.ReadVram(layer?49:0,layer?4480:0,10,x,y);std::memcpy(bytes.data()+(y*w+x)*20+layer*4,&v,4);}
++    }return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();};
++    for(unsigned i=0;i<rounds;++i){if(i&1){bulkMs+=run(true);scalarMs+=run(false);}else{scalarMs+=run(false);bulkMs+=run(true);}if(scalar!=bulk)return 4;}
++    std::printf("%u format/base/stride cases and 8 full 640x448x5 reads matched; bounds guard passed\n",checks);
++    std::printf("640x448x5 mean scalar=%.3fms bulk=%.3fms speedup=%.3fx\n",scalarMs/rounds,bulkMs/rounds,scalarMs/bulkMs);
++}
+diff --git a/tools/test_gs_bulk_read.bat b/tools/test_gs_bulk_read.bat
+new file mode 100644
+--- /dev/null
++++ b/tools/test_gs_bulk_read.bat
+@@ -0,0 +1,12 @@
++@echo off
++setlocal
++cd /d "%~dp0.."
++call "E:\Programs\VisualStudio\VC\Auxiliary\Build\vcvars64.bat" >nul
++set GS=third_party\PS2Recomp\ps2xRuntime
++pushd out\vulkan_test
++clang-cl /nologo /std:c++20 /O2 /EHsc /MD /D_CRT_SECURE_NO_WARNINGS /I"..\..\%GS%\include" ..\..\tools\test_gs_bulk_read.cpp "..\..\%GS%\src\lib\gs\gs_cpu_backend.cpp" "..\..\%GS%\src\lib\gs\ps2_gs_memory.cpp" /Fe:test_gs_bulk_read.exe
++if errorlevel 1 (popd & exit /b 1)
++test_gs_bulk_read.exe
++set RESULT=%ERRORLEVEL%
++popd
++exit /b %RESULT%

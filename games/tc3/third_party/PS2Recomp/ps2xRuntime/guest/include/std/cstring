@@ -1,0 +1,22 @@
+#pragma once
+#include <cstdint>
+// [cz-recomp] 2026-11-26: see <cstdint> here. As Microsoft's headers declare them (vcruntime_string.h, MSVC
+// <cstring>): the C functions, which clang knows and expands inline (every copy in the game code has a fixed size),
+// and std:: names for the same functions, not wrappers. A wrapper is inlined later than a known function is
+// expanded, and the game code then came out different (a 4-byte copy through a float register instead of an
+// integer one, 890 of 3,783 EE functions, 2026-11-26). A call that stays goes to the C runtime's own function, which
+// the DLL imports as the executable does (guest/lib/vcruntime.def).
+extern "C" {
+int __cdecl memcmp(const void *_Buf1, const void *_Buf2, size_t _Size);
+void *__cdecl memcpy(void *_Dst, const void *_Src, size_t _Size);
+__declspec(dllimport) void *__cdecl memmove(void *_Dst, const void *_Src, size_t _Size);
+void *__cdecl memset(void *_Dst, int _Val, size_t _Size);
+size_t __cdecl strlen(const char *_Str);
+}
+namespace std {
+using ::memcmp;
+using ::memcpy;
+using ::memmove;
+using ::memset;
+using ::strlen;
+}  // namespace std

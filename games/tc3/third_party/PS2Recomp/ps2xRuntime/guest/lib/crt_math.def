@@ -1,0 +1,18 @@
+; [cz-recomp] 2026-11-26: the C runtime maths the game code DLL may call, from the same Windows DLL the executable
+; imports them from (guest/include/std/cmath declares them as Microsoft's headers do). build_game_code.py makes an
+; import library of it; only what is called ends up imported.
+LIBRARY "api-ms-win-crt-math-l1-1-0.dll"
+EXPORTS
+    ceil
+    ceilf
+    floor
+    floorf
+    round
+    roundf
+    sqrt
+    sqrtf
+    trunc
+    truncf
+    _dsign
+    _fdsign
+    _ldsign

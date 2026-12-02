@@ -1,0 +1,54 @@
+#pragma once
+// [cz-recomp] 2026-11-26: see <cstdint> here. The limits the game code asks for, from the compiler's own constants
+// (the same values the C++ library returns).
+namespace std {
+template <class T>
+struct numeric_limits;
+
+template <>
+struct numeric_limits<float>
+{
+    static constexpr bool is_specialized = true;
+    static constexpr float min() noexcept { return __FLT_MIN__; }
+    static constexpr float max() noexcept { return __FLT_MAX__; }
+    static constexpr float lowest() noexcept { return -__FLT_MAX__; }
+    static constexpr float epsilon() noexcept { return __FLT_EPSILON__; }
+    static constexpr float denorm_min() noexcept { return __FLT_DENORM_MIN__; }
+    static constexpr float infinity() noexcept { return __builtin_huge_valf(); }
+    static constexpr float quiet_NaN() noexcept { return __builtin_nanf(""); }
+};
+
+template <>
+struct numeric_limits<double>
+{
+    static constexpr bool is_specialized = true;
+    static constexpr double min() noexcept { return __DBL_MIN__; }
+    static constexpr double max() noexcept { return __DBL_MAX__; }
+    static constexpr double lowest() noexcept { return -__DBL_MAX__; }
+    static constexpr double epsilon() noexcept { return __DBL_EPSILON__; }
+    static constexpr double denorm_min() noexcept { return __DBL_DENORM_MIN__; }
+    static constexpr double infinity() noexcept { return __builtin_huge_val(); }
+    static constexpr double quiet_NaN() noexcept { return __builtin_nan(""); }
+};
+
+#define PS2_GUEST_INT_LIMITS(T, lo, hi)                       \
+    template <>                                               \
+    struct numeric_limits<T>                                  \
+    {                                                         \
+        static constexpr bool is_specialized = true;          \
+        static constexpr T min() noexcept { return lo; }      \
+        static constexpr T max() noexcept { return hi; }      \
+        static constexpr T lowest() noexcept { return lo; }   \
+    };
+PS2_GUEST_INT_LIMITS(signed char, -__SCHAR_MAX__ - 1, __SCHAR_MAX__)
+PS2_GUEST_INT_LIMITS(unsigned char, 0, static_cast<unsigned char>(__SCHAR_MAX__ * 2 + 1))
+PS2_GUEST_INT_LIMITS(short, -__SHRT_MAX__ - 1, __SHRT_MAX__)
+PS2_GUEST_INT_LIMITS(unsigned short, 0, static_cast<unsigned short>(__SHRT_MAX__ * 2 + 1))
+PS2_GUEST_INT_LIMITS(int, -__INT_MAX__ - 1, __INT_MAX__)
+PS2_GUEST_INT_LIMITS(unsigned int, 0u, __INT_MAX__ * 2u + 1u)
+PS2_GUEST_INT_LIMITS(long, -__LONG_MAX__ - 1L, __LONG_MAX__)
+PS2_GUEST_INT_LIMITS(unsigned long, 0ul, __LONG_MAX__ * 2ul + 1ul)
+PS2_GUEST_INT_LIMITS(long long, -__LONG_LONG_MAX__ - 1LL, __LONG_LONG_MAX__)
+PS2_GUEST_INT_LIMITS(unsigned long long, 0ull, __LONG_LONG_MAX__ * 2ull + 1ull)
+#undef PS2_GUEST_INT_LIMITS
+}  // namespace std

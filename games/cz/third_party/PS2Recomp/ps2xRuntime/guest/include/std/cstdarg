@@ -1,0 +1,7 @@
+#pragma once
+// [cz-recomp] 2026-11-26: see <cstdint> here. The compiler's own <stdarg.h>.
+#include <stdarg.h>
+
+namespace std {
+using ::va_list;
+}

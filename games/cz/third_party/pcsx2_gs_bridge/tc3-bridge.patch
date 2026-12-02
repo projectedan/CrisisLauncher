@@ -1,0 +1,698 @@
+diff --git a/tools/pcsx2-gs-bridge/bridge.cpp b/tools/pcsx2-gs-bridge/bridge.cpp
+index 01d3c3b..180c060 100644
+--- a/tools/pcsx2-gs-bridge/bridge.cpp
++++ b/tools/pcsx2-gs-bridge/bridge.cpp
+@@ -46,6 +46,7 @@
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <thread>
+ #include <vector>
+ 
+ #if defined(_WIN32)
+@@ -278,6 +279,9 @@ bool InitializePcsx2BaseSettings(std::string& error)
+         return true;
+ 
+     rrv_pcsx2_gs_bridge_initialize_host_console();
++    // [tc3-recomp] PCSX2's own log to a file (a redirected process has no console for it to print to).
++    if (const char* log_path = std::getenv("TC3_PCSX2_GS_LOG"); log_path && log_path[0] != '\0')
++        Log::SetFileOutputLevel(LOGLEVEL_DEBUG, log_path);
+ 
+     EmuFolders::SetAppRoot();
+     // The canonical package reader has already verified the loaded image. Its
+@@ -295,8 +299,21 @@ bool InitializePcsx2BaseSettings(std::string& error)
+         return false;
+     }
+ 
+-    if (!FileSystem::DirectoryExists(EmuFolders::Resources.c_str()) ||
+-        !EmuFolders::SetDataDirectory(nullptr))
++    // [tc3-recomp] 2026-11-26: TC3_PCSX2_GS_DATA_DIR=<folder> is PCSX2's data folder (its shader and pipeline caches
++    // go in <folder>\cache), so a port keeps its own instead of Documents\PCSX2, which an installed PCSX2 shares (and
++    // a PCSX2 of another version empties a shader cache that carries another version number). Unset: as before.
++    bool data_ready = false;
++    if (const char* data_dir = std::getenv("TC3_PCSX2_GS_DATA_DIR"); data_dir && data_dir[0] != '\0')
++    {
++        EmuFolders::DataRoot = Path::Canonicalize(data_dir);
++        EmuFolders::Settings = Path::Combine(EmuFolders::DataRoot, "inis");
++        data_ready = FileSystem::EnsureDirectoryExists(EmuFolders::DataRoot.c_str(), true) &&
++                     FileSystem::EnsureDirectoryExists(EmuFolders::Settings.c_str(), false);
++        std::fprintf(stderr, "[pcsx2-gs-bridge] data folder: %s\n", EmuFolders::DataRoot.c_str());
++    }
++    else
++        data_ready = EmuFolders::SetDataDirectory(nullptr);
++    if (!FileSystem::DirectoryExists(EmuFolders::Resources.c_str()) || !data_ready)
+     {
+         error = "PCSX2 resources/data directory setup failed";
+         return false;
+@@ -578,6 +595,22 @@ void ApplyRrvMetalHardwareProfile(GSRendererType renderer, Pcsx2Config::GSOption
+     bool paltex = true;
+     const bool paltex_overridden = ParseMetalPaltexOverride(paltex);
+     options.GPUPaletteConversion = paltex;
++    // Blending accuracy (PCSX2's "Blending Accuracy": 0 Minimum, 1 Basic = PCSX2's default and what the bridge has
++    // always run with, 2 Medium, 3 High, 4 Full, 5 Maximum). RRV_PCSX2_GS_BLEND=<0-5>; unset or invalid leaves it.
++    // Added 2026-11-28 for Time Crisis 3's sniper scope (PCSX2 issue 12966: a higher level for the scope's haze).
++    bool blend_overridden = false;
++    if (const char* value = std::getenv("RRV_PCSX2_GS_BLEND"); value && value[0] != '\0')
++    {
++        if (value[0] >= '0' && value[0] <= '5' && value[1] == '\0')
++        {
++            options.AccurateBlendingUnit = static_cast<AccBlendLevel>(value[0] - '0');
++            blend_overridden = true;
++        }
++        else
++            std::fprintf(stderr, "[pcsx2-gs-bridge] ignoring invalid RRV_PCSX2_GS_BLEND=%s (expected 0 to 5)\n", value);
++    }
++    std::fprintf(stderr, "[pcsx2-gs-bridge] blending accuracy: BlendingAccuracy=%u%s\n",
++                 static_cast<unsigned>(options.AccurateBlendingUnit), blend_overridden ? " [env override]" : "");
+     std::fprintf(stderr,
+                  "[pcsx2-gs-bridge] RR5 %s profile: TextureInsideRt=%u (%s)%s "
+                  "CPUSpriteRenderBW=%u%s CPUSpriteRenderLevel=%u RewriteLargeST=%u "
+@@ -1605,6 +1638,32 @@ extern "C" RrvPcsx2GsBridge* rrv_pcsx2_gs_bridge_create(
+         GSRrvSetSpriteCoverage(false);
+         SpriteCoverage() = {};
+     }
++    // [tc3-recomp] Time Crisis 3 overrides (local change, see TimeCrisis3-Recomp third_party/pcsx2_gs_bridge).
++    // PCSX2's GameIndex entry for SLUS-20645 sets texturePreloading 0 ("performs much better with no preload"),
++    // textureInsideRT 1 and halfPixelOffset 5. Single-digit values; unset leaves the bridge's own setting.
++    {
++        const auto digit = [](const char* name, int max, int& out) {
++            const char* v = std::getenv(name);
++            if (!v || v[0] < '0' || v[0] > '0' + max || v[1] != '\0')
++                return false;
++            out = v[0] - '0';
++            return true;
++        };
++        int value = 0;
++        if (digit("TC3_PCSX2_GS_PRELOAD", 2, value))
++            options.TexturePreloading = static_cast<TexturePreloadingLevel>(value);
++        if (digit("TC3_PCSX2_GS_CPU_SPRITE_LEVEL", 2, value))
++            options.UserHacks_CPUSpriteRenderLevel = static_cast<u8>(value);
++        if (digit("TC3_PCSX2_GS_HPO", 5, value))
++            options.UserHacks_HalfPixelOffset = static_cast<GSHalfPixelOffset>(value);
++        if (digit("TC3_PCSX2_GS_UPSCALE", 8, value) && value >= 1)
++            options.UpscaleMultiplier = static_cast<float>(value);
++        std::fprintf(stderr, "[pcsx2-gs-bridge] TC3 overrides: preload=%u cpuSpriteLevel=%u hpo=%u upscale=%.0f\n",
++                     static_cast<unsigned>(options.TexturePreloading),
++                     static_cast<unsigned>(options.UserHacks_CPUSpriteRenderLevel),
++                     static_cast<unsigned>(options.UserHacks_HalfPixelOffset),
++                     static_cast<double>(options.UpscaleMultiplier));
++    }
+     // RRV_PCSX2_GS_INTERLACE=<n> selects Pcsx2Config::GSOptions::InterlaceMode
+     // (0=Automatic .. 9=AdaptiveBFF, see PCSX2 Config.h GSInterlaceMode).
+     // Default is unchanged (PCSX2's own Automatic) so this is observation-only
+@@ -3069,6 +3128,62 @@ extern "C" int rrv_pcsx2_gs_bridge_read_local_memory(
+     return 1;
+ }
+ 
++// [tc3-recomp] 2026-11-27 (tc3-pcsx2-async-read.patch): see the header. PCSX2 validates the transfer exactly as for
++// rrv_pcsx2_gs_bridge_read_local_memory (GSState::RrvReadLocalMemoryBegin) and keeps the read until it is collected.
++extern "C" uint32_t rrv_pcsx2_gs_bridge_read_local_memory_begin(
++    RrvPcsx2GsBridge* bridge, uint32_t byte_count,
++    uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg,
++    uint32_t* on_gpu, char* error, uint32_t error_capacity)
++{
++    if (on_gpu)
++        *on_gpu = 0u;
++    if (!bridge || !bridge->open)
++    {
++        SetError(error, error_capacity, "PCSX2 GS bridge is not open");
++        return 0u;
++    }
++    if (byte_count == 0u || static_cast<uint64_t>(byte_count) > RRV_PCSX2_GS_BRIDGE_LOCAL_MEMORY_BYTES)
++    {
++        SetError(error, error_capacity, "local-memory read size %u is not valid", byte_count);
++        return 0u;
++    }
++    const ScopedBridgeGsFpcr fpcr_guard(bridge->fp_isolated);
++    bool gpu = false;
++    const uint32_t ticket = GSReadLocalMemoryBegin(byte_count, bitbltbuf, trxpos, trxreg, &gpu);
++    if (ticket == 0u)
++    {
++        SetError(error, error_capacity,
++                 "PCSX2 refused the local-to-host transfer, or 8 reads are already waiting to be collected");
++        return 0u;
++    }
++    if (on_gpu)
++        *on_gpu = gpu ? 1u : 0u;
++    return ticket;
++}
++
++extern "C" int rrv_pcsx2_gs_bridge_read_local_memory_collect(
++    RrvPcsx2GsBridge* bridge, uint32_t ticket, uint8_t* dst, uint32_t byte_count,
++    char* error, uint32_t error_capacity)
++{
++    if (!bridge || !bridge->open)
++    {
++        SetError(error, error_capacity, "PCSX2 GS bridge is not open");
++        return 0;
++    }
++    if (!dst || byte_count == 0u)
++    {
++        SetError(error, error_capacity, "local-memory collect needs a destination and a byte count");
++        return 0;
++    }
++    const ScopedBridgeGsFpcr fpcr_guard(bridge->fp_isolated);
++    if (!GSReadLocalMemoryCollect(ticket, dst, byte_count))
++    {
++        SetError(error, error_capacity, "no started read with ticket %u and %u bytes", ticket, byte_count);
++        return 0;
++    }
++    return 1;
++}
++
+ extern "C" int rrv_pcsx2_gs_bridge_snapshot_local_memory(
+     RrvPcsx2GsBridge* bridge, uint8_t* dst, uint32_t byte_count,
+     char* error, uint32_t error_capacity)
+@@ -3457,6 +3572,37 @@ void RunHostOverlay()
+     ui.set_integer_scaling = OverlaySetIntegerScaling;
+     ui.set_fxaa = OverlaySetFxaa;
+     ui.set_cas = OverlaySetCas;
++    // [tc3-recomp] raw drawing for a host-drawn menu at window resolution
++    ui.draw_quad = [](const float* p, uint32_t abgr) {
++        if (p)
++            ImGui::GetBackgroundDrawList()->AddQuadFilled(ImVec2(p[0], p[1]), ImVec2(p[2], p[3]), ImVec2(p[4], p[5]),
++                                                          ImVec2(p[6], p[7]), abgr);
++    };
++    ui.font_load = [](const char* path) -> void* {
++        return path ? ImGui::GetIO().Fonts->AddFontFromFileTTF(path) : nullptr;
++    };
++    ui.draw_text = [](void* font, float pixels, float x, float y, uint32_t abgr, const char* text) {
++        if (text)
++            ImGui::GetBackgroundDrawList()->AddText(font ? static_cast<ImFont*>(font) : ImGuiManager::GetStandardFont(),
++                                                    pixels, ImVec2(x, y), abgr, text);
++    };
++    ui.draw_triangles = [](const float* xy, const uint32_t* abgr, int vertices) {
++        vertices -= vertices % 3;
++        if (!xy || !abgr || vertices < 3)
++            return;
++        ImDrawList* list = ImGui::GetBackgroundDrawList();
++        const ImVec2 white = ImGui::GetFontTexUvWhitePixel();
++        list->PrimReserve(vertices, vertices);
++        for (int i = 0; i < vertices; ++i)
++        {
++            list->PrimWriteIdx(static_cast<ImDrawIdx>(list->_VtxCurrentIdx));
++            list->PrimWriteVtx(ImVec2(xy[2 * i], xy[2 * i + 1]), white, abgr[i]);
++        }
++    };
++    ui.text_width = [](void* font, float pixels, const char* text) -> float {
++        ImFont* f = font ? static_cast<ImFont*>(font) : ImGuiManager::GetStandardFont();
++        return (f && text) ? f->CalcTextSizeA(pixels, FLT_MAX, 0.0f, text).x : 0.0f;
++    };
+     s_overlay_frame(s_overlay_context, &ui);
+     if (s_overlay_font_pushed)
+     {
+@@ -3556,6 +3702,43 @@ extern "C" int rrv_pcsx2_gs_bridge_vsync(
+     if (SpriteCoverage().on)
+         GSRrvClearAlignedSprites(); // this field's draws are flushed
+     HudStatsFieldEnd();
++    {
++        // RRV_PCSX2_GS_PERF=1 (2026-11-29): PCSX2's own counters, summed over 120 fields and printed as one line:
++        // what the hardware renderer did (GS draws, draw calls sent to the graphics card, read-backs from it,
++        // texture copies and uploads, barriers, render passes) and the busiest single field. For a slowdown that
++        // only shows in play: the line says which kind of work grew. Costs a few additions a field.
++        static const bool perf_on = [] { const char* v = std::getenv("RRV_PCSX2_GS_PERF"); return v && v[0] == '1'; }();
++        if (perf_on)
++        {
++            static std::array<double, GSPerfMon::CounterLast> last{}, sum{}, worst{};
++            static uint32_t fields = 0;
++            double field_calls = 0.0;
++            std::array<double, GSPerfMon::CounterLast> now{}, delta{};
++            for (size_t i = 0; i < now.size(); ++i)
++            {
++                now[i] = g_perfmon.GetCounter(static_cast<GSPerfMon::counter_t>(i));
++                delta[i] = now[i] >= last[i] ? now[i] - last[i] : now[i]; // the counters start again now and then
++                sum[i] += delta[i];
++            }
++            last = now;
++            field_calls = delta[GSPerfMon::DrawCalls];
++            if (field_calls >= worst[GSPerfMon::DrawCalls])
++                worst = delta;
++            if (++fields == 120u)
++            {
++                std::fprintf(stderr,
++                             "[gs-perf] 120 fields: draws %.0f calls %.0f readbacks %.0f texcopies %.0f uploads %.0f barriers %.0f passes %.0f prims %.0f"
++                             " | busiest field: draws %.0f calls %.0f readbacks %.0f texcopies %.0f uploads %.0f passes %.0f\n",
++                             sum[GSPerfMon::Draw], sum[GSPerfMon::DrawCalls], sum[GSPerfMon::Readbacks], sum[GSPerfMon::TextureCopies],
++                             sum[GSPerfMon::TextureUploads], sum[GSPerfMon::Barriers], sum[GSPerfMon::RenderPasses], sum[GSPerfMon::Prim],
++                             worst[GSPerfMon::Draw], worst[GSPerfMon::DrawCalls], worst[GSPerfMon::Readbacks], worst[GSPerfMon::TextureCopies],
++                             worst[GSPerfMon::TextureUploads], worst[GSPerfMon::RenderPasses]);
++                sum = {};
++                worst = {};
++                fields = 0;
++            }
++        }
++    }
+ #if defined(__linux__)
+     GsWaitLogger().Field(bridge->direct_present);
+ #endif
+@@ -3782,6 +3965,347 @@ extern "C" int rrv_pcsx2_gs_bridge_receipt_set_epoch_identity(
+ }
+ #endif
+ 
++// TC3: the drawing submitted so far goes to the graphics card now (GSRrvSubmitNowVK / GSRrvSubmitNowD3D11 in the
++// PCSX2 tree). On the serialized GS owner, like submit and vsync. Returns 1 when the renderer has such a send.
++void GSRrvSubmitNowVK();
++#if defined(_WIN32)
++void GSRrvSubmitNowD3D11();
++#endif
++extern "C" RRV_PCSX2_GS_BRIDGE_API int rrv_pcsx2_gs_bridge_send_to_gpu(RrvPcsx2GsBridge* bridge)
++{
++    if (!bridge || !g_gs_device)
++        return 0;
++    switch (g_gs_device->GetRenderAPI())
++    {
++    case RenderAPI::Vulkan:
++        GSRrvSubmitNowVK();
++        return 1;
++#if defined(_WIN32)
++    case RenderAPI::D3D11:
++        GSRrvSubmitNowD3D11();
++        return 1;
++#endif
++    default:
++        return 0;
++    }
++}
++
++// TC3: when the presented pictures reached the display (GSRrvPresentFeedbackRead in the PCSX2 tree's GSDeviceVK.cpp;
++// RRV_PCSX2_GS_PRESENT_FEEDBACK=1, Vulkan with VK_KHR_present_wait). On the serialized GS owner, like vsync.
++extern "C" RRV_PCSX2_GS_BRIDGE_API uint32_t rrv_pcsx2_gs_bridge_present_feedback(
++    RrvPcsx2GsBridge* bridge, RrvPcsx2GsBridgePresentShown* out, uint32_t max, RrvPcsx2GsBridgePresentFeedback* state)
++{
++    if (state)
++        *state = {};
++    if (!bridge || !g_gs_device || g_gs_device->GetRenderAPI() != RenderAPI::Vulkan)
++        return 0;
++    static_assert(sizeof(RrvPcsx2GsBridgePresentShown) == sizeof(GSRrvPresentShown));
++    GSRrvPresentFeedbackState s{};
++    const uint32_t count = GSRrvPresentFeedbackRead(reinterpret_cast<GSRrvPresentShown*>(out), out ? max : 0, &s);
++    if (state)
++    {
++        state->timed_out = s.timed_out;
++        state->failed = s.failed;
++        state->in_use = s.in_use;
++    }
++    return count;
++}
++
++// [tc3-recomp] 2026-11-26: the pipeline list (rrv_pcsx2_gs_bridge_pipeline_list_*, see the header). The file: a
++// 32-byte header ("RRVPIPE1", format 1, entry size 32, the selector layout's signature, 8 zero bytes), then one 40-byte
++// record per pipeline: PCSX2's 32-byte GSDeviceVK::PipelineSelector as it was built, a 32-bit check of those bytes
++// (FNV-1a) and 4 zero bytes. The list only grows: each run adds the pipelines it built that were not listed, and
++// nothing is ever removed. Its rules, so that no run's work is lost and every launch builds what is listed:
++//  - A list with another signature (another selector layout: GSRrvPipelineListSignatureVK) cannot be read. It is
++//    renamed <path>.<date>-<time>.old, never deleted, a new list begins, and the log and the status say so.
++//  - A record whose check fails ends the reading (a run ended while writing it): the file is written again without it.
++//  - A list that cannot be written (a read-only folder) is still built from; only adding stops (status read_only).
++//  - After a failed write nothing more is written that run, so a part-written record can only be the file's last.
++// Everything here runs on the bridge's owner thread (PCSX2's GS thread); the PCSX2 side is
++// tc3-pcsx2-pipeline-list.patch.
++extern void (*g_rrv_pipeline_created)(const void* key, uint32_t size);
++int GSRrvBuildPipelineVK(const void* key, uint32_t size);
++uint64_t GSRrvPipelineListSignatureVK();
++void GSRrvFlushPipelineCacheVK();
++
++namespace
++{
++constexpr char kPipelineListMagic[8] = {'R', 'R', 'V', 'P', 'I', 'P', 'E', '1'};
++constexpr uint32_t kPipelineListFormat = 1u, kPipelineKeyBytes = 32u, kPipelineRecordBytes = 40u;
++using PipelineKey = std::array<uint8_t, kPipelineKeyBytes>;
++
++struct PipelineList
++{
++    std::string path;
++    bool open = false;                      // a list is in use (built from), whether or not it can be written
++    std::FILE* file = nullptr;              // open for appending; null when the list cannot be written
++    std::vector<PipelineKey> keys;          // in file order, which is the order they are built in
++    std::vector<PipelineKey> sorted;        // the same, sorted, to find one
++    size_t next = 0;                        // the next entry to build for the current renderer
++    uint32_t added = 0, unsaved = 0, built = 0, skipped = 0;
++    uint64_t signature = 0;
++    bool set_aside = false, flushed = false;
++};
++PipelineList g_pipeline_list;
++
++uint32_t PipelineKeyCheck(const uint8_t* key)
++{
++    uint32_t hash = 0x811c9dc5u;
++    for (uint32_t i = 0; i < kPipelineKeyBytes; i++)
++        hash = (hash ^ key[i]) * 0x01000193u;
++    return hash;
++}
++
++bool WritePipelineRecord(std::FILE* file, const PipelineKey& key)
++{
++    uint8_t record[kPipelineRecordBytes] = {};
++    std::memcpy(record, key.data(), kPipelineKeyBytes);
++    const uint32_t check = PipelineKeyCheck(key.data());
++    std::memcpy(record + kPipelineKeyBytes, &check, sizeof(check));
++    return std::fwrite(record, sizeof(record), 1, file) == 1;
++}
++
++bool WritePipelineHeader(std::FILE* file, uint64_t signature)
++{
++    uint8_t header[32] = {};
++    std::memcpy(header, kPipelineListMagic, sizeof(kPipelineListMagic));
++    std::memcpy(header + 8, &kPipelineListFormat, 4);
++    std::memcpy(header + 12, &kPipelineKeyBytes, 4);
++    std::memcpy(header + 16, &signature, 8);
++    return std::fwrite(header, sizeof(header), 1, file) == 1;
++}
++
++bool InsertPipelineKey(PipelineList& list, const PipelineKey& k)
++{
++    const auto at = std::lower_bound(list.sorted.begin(), list.sorted.end(), k);
++    if (at != list.sorted.end() && *at == k)
++        return false;
++    list.sorted.insert(at, k);
++    list.keys.push_back(k);
++    return true;
++}
++
++// PCSX2 built a pipeline (GSDeviceVK::GetTFXPipeline): one not in the list goes into the file at once, so a run that
++// ends without closing the renderer keeps it. This is rare (a moment that is already a build of a few milliseconds),
++// and nothing at all once the list is complete.
++void NotePipelineBuilt(const void* key, uint32_t size)
++{
++    PipelineList& list = g_pipeline_list;
++    if (!list.open || size != kPipelineKeyBytes)
++        return;
++    PipelineKey k;
++    std::memcpy(k.data(), key, kPipelineKeyBytes);
++    if (!InsertPipelineKey(list, k))
++        return;
++    if (list.next == list.keys.size() - 1)
++        list.next = list.keys.size(); // built by this renderer already
++    if (list.file && WritePipelineRecord(list.file, k) && std::fflush(list.file) == 0)
++    {
++        list.added++;
++        return;
++    }
++    list.unsaved++;
++    if (list.file)
++    {
++        std::fprintf(stderr, "[pcsx2-gs-bridge] pipeline list: ERROR cannot write %s; no more is added this run\n",
++                     list.path.c_str());
++        std::fclose(list.file);
++        list.file = nullptr;
++    }
++}
++
++std::string PipelineListAsideName(const std::string& path)
++{
++    const std::time_t now = std::time(nullptr);
++    std::tm local{};
++#if defined(_WIN32)
++    localtime_s(&local, &now);
++#else
++    localtime_r(&now, &local);
++#endif
++    char stamp[32];
++    std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local);
++    return path + "." + stamp + ".old";
++}
++} // namespace
++
++extern "C" RRV_PCSX2_GS_BRIDGE_API int rrv_pcsx2_gs_bridge_pipeline_list_open(RrvPcsx2GsBridge* bridge, const char* path)
++{
++    PipelineList& list = g_pipeline_list;
++    if (!bridge || !bridge->open || !path || !path[0])
++        return -1;
++    const uint64_t signature = GSRrvPipelineListSignatureVK();
++    if (signature == 0)
++        return -1; // not the Vulkan renderer: the list is left as it is
++    if (list.open && list.path == path)
++    {
++        // A new renderer (a restart for another scale): it has none of the pipelines yet.
++        list.next = 0;
++        list.built = list.skipped = 0;
++        list.flushed = false;
++        return static_cast<int>(list.keys.size());
++    }
++    if (list.file)
++        std::fclose(list.file);
++    list = PipelineList{};
++    list.path = path;
++    list.signature = signature;
++
++    // Read what is there. A list that exists but cannot be opened (held by another program at that moment) is not
++    // used this run at all: neither built from as if empty nor added to.
++    bool rewrite = false;
++    std::FILE* in = FileSystem::OpenCFile(path, "rb");
++    for (int tries = 0; !in && tries < 10 && FileSystem::FileExists(path); tries++)
++    {
++        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // held for a moment (a virus scanner, a copy)
++        in = FileSystem::OpenCFile(path, "rb");
++    }
++    if (!in && FileSystem::FileExists(path))
++    {
++        std::fprintf(stderr, "[pcsx2-gs-bridge] pipeline list: ERROR %s exists but cannot be read: not used this run\n", path);
++        list = PipelineList{};
++        return -1;
++    }
++    if (in)
++    {
++        uint8_t header[32] = {};
++        uint32_t format = 0, key_bytes = 0;
++        uint64_t file_signature = 0;
++        const bool have_header = std::fread(header, sizeof(header), 1, in) == 1;
++        std::memcpy(&format, header + 8, 4);
++        std::memcpy(&key_bytes, header + 12, 4);
++        std::memcpy(&file_signature, header + 16, 8);
++        if (!have_header || std::memcmp(header, kPipelineListMagic, sizeof(kPipelineListMagic)) != 0 ||
++            format != kPipelineListFormat || key_bytes != kPipelineKeyBytes || file_signature != signature)
++        {
++            std::fclose(in);
++            const std::string aside = PipelineListAsideName(list.path);
++            if (!FileSystem::RenamePath(path, aside.c_str()))
++            {
++                std::fprintf(stderr, "[pcsx2-gs-bridge] pipeline list: ERROR %s is from another bridge build "
++                                     "(signature %016llx, this build %016llx) and cannot be renamed: not used\n", path,
++                             static_cast<unsigned long long>(file_signature), static_cast<unsigned long long>(signature));
++                list = PipelineList{};
++                return -1;
++            }
++            list.set_aside = true;
++            std::fprintf(stderr, "[pcsx2-gs-bridge] pipeline list: WARNING %s is from another bridge build (signature "
++                                 "%016llx, this build %016llx): kept as %s, a new list begins (convert it with "
++                                 "pipeline_list.py if the selectors did not change)\n", path,
++                         static_cast<unsigned long long>(file_signature), static_cast<unsigned long long>(signature),
++                         aside.c_str());
++        }
++        else
++        {
++            // Whole records only: a part of one at the end (a run that ended while writing it) is dropped.
++            const auto size = FileSystem::FSize64(in);
++            const size_t records = size > 32 ? static_cast<size_t>((size - 32) / kPipelineRecordBytes) : 0u;
++            rewrite = size < 32 || (size - 32) % kPipelineRecordBytes != 0;
++            uint8_t record[kPipelineRecordBytes];
++            for (size_t r = 0; r < records; r++)
++            {
++                uint32_t check = 0;
++                if (std::fread(record, sizeof(record), 1, in) != 1 ||
++                    (std::memcpy(&check, record + kPipelineKeyBytes, sizeof(check)), check != PipelineKeyCheck(record)))
++                {
++                    rewrite = true; // a damaged record: it and what follows are dropped
++                    break;
++                }
++                PipelineKey k;
++                std::memcpy(k.data(), record, kPipelineKeyBytes);
++                InsertPipelineKey(list, k);
++            }
++            std::fclose(in);
++            if (rewrite)
++                std::fprintf(stderr, "[pcsx2-gs-bridge] pipeline list: %s ended in a part-written or damaged entry: "
++                                     "%zu whole entries kept\n", path, list.keys.size());
++        }
++    }
++
++    // Keep it open for what this run adds; a new or damaged list is written whole first. If it cannot be written,
++    // what was read is still built from.
++    bool writable = true;
++    if (rewrite || !FileSystem::FileExists(path))
++    {
++        std::FILE* out = FileSystem::OpenCFile(path, "wb");
++        bool ok = out && WritePipelineHeader(out, signature);
++        for (size_t i = 0; ok && i < list.keys.size(); i++)
++            ok = WritePipelineRecord(out, list.keys[i]);
++        if (out && std::fclose(out) != 0)
++            ok = false;
++        writable = ok;
++    }
++    if (writable)
++        list.file = FileSystem::OpenCFile(path, "ab");
++    if (!list.file)
++        std::fprintf(stderr, "[pcsx2-gs-bridge] pipeline list: WARNING %s cannot be written: its %zu entries are built, "
++                             "but nothing new is added\n", path, list.keys.size());
++    list.open = true;
++    g_rrv_pipeline_created = &NotePipelineBuilt;
++    std::fprintf(stderr, "[pcsx2-gs-bridge] pipeline list: %zu entries in %s (signature %016llx)%s\n", list.keys.size(),
++                 path, static_cast<unsigned long long>(signature), list.file ? "" : ", read-only");
++    return static_cast<int>(list.keys.size());
++}
++
++extern "C" RRV_PCSX2_GS_BRIDGE_API int rrv_pcsx2_gs_bridge_pipeline_list_precompile(
++    RrvPcsx2GsBridge* bridge, uint32_t budget_ms, uint32_t* done, uint32_t* total)
++{
++    PipelineList& list = g_pipeline_list;
++    if (!bridge || !bridge->open || !list.open)
++        return -1;
++    const ScopedBridgeGsFpcr fpcr_guard(bridge->fp_isolated);
++    const auto start = std::chrono::steady_clock::now();
++    int result = 1;
++    while (list.next < list.keys.size())
++    {
++        const int built = GSRrvBuildPipelineVK(list.keys[list.next].data(), kPipelineKeyBytes);
++        if (built < 0)
++        {
++            result = -1; // the renderer is not Vulkan
++            break;
++        }
++        list.next++;
++        (built ? list.built : list.skipped)++;
++        if (budget_ms != 0u && std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(budget_ms))
++            break;
++    }
++    if (result == 1 && list.next < list.keys.size())
++        result = 0;
++    if (result == 1 && !list.flushed)
++    {
++        GSRrvFlushPipelineCacheVK();
++        list.flushed = true;
++        if (list.skipped != 0u)
++            std::fprintf(stderr, "[pcsx2-gs-bridge] pipeline list: %u of %zu entries not built (not for this "
++                                 "graphics card, or failed)\n", list.skipped, list.keys.size());
++    }
++    if (done)
++        *done = static_cast<uint32_t>(list.next);
++    if (total)
++        *total = static_cast<uint32_t>(list.keys.size());
++    return result;
++}
++
++extern "C" RRV_PCSX2_GS_BRIDGE_API int rrv_pcsx2_gs_bridge_pipeline_list_status(
++    RrvPcsx2GsBridge* bridge, RrvPcsx2GsBridgePipelineListStatus* status)
++{
++    if (!bridge || !status || status->struct_size < sizeof(RrvPcsx2GsBridgePipelineListStatus))
++        return -1;
++    const PipelineList& list = g_pipeline_list;
++    RrvPcsx2GsBridgePipelineListStatus s{};
++    s.struct_size = sizeof(s);
++    s.entries = static_cast<uint32_t>(list.keys.size());
++    s.built = list.built;
++    s.skipped = list.skipped;
++    s.added = list.added;
++    s.unsaved = list.unsaved;
++    s.read_only = list.open && !list.file ? 1u : 0u;
++    s.set_aside = list.set_aside ? 1u : 0u;
++    s.signature = list.signature;
++    *status = s;
++    return list.open ? 1 : 0;
++}
++
+ extern "C" int rrv_pcsx2_gs_bridge_resize(
+     RrvPcsx2GsBridge* bridge, uint32_t width_pixels, uint32_t height_pixels,
+     float backing_scale, char* error, uint32_t error_capacity)
+diff --git a/tools/pcsx2-gs-bridge/rrv_pcsx2_gs_bridge.h b/tools/pcsx2-gs-bridge/rrv_pcsx2_gs_bridge.h
+index 462a985..50c62e7 100644
+--- a/tools/pcsx2-gs-bridge/rrv_pcsx2_gs_bridge.h
++++ b/tools/pcsx2-gs-bridge/rrv_pcsx2_gs_bridge.h
+@@ -226,6 +226,22 @@ RRV_PCSX2_GS_BRIDGE_API int rrv_pcsx2_gs_bridge_read_local_memory(
+     uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg,
+     char* error, uint32_t error_capacity);
+ 
++// [tc3-recomp] 2026-11-27 (tc3-pcsx2-async-read.patch): the same transfer, whole and still unread, started without
++// waiting for the GPU. rrv_pcsx2_gs_bridge_read_local_memory waits mid-frame for the GPU to finish everything drawn so
++// far (3-4 ms a read measured in Crisis Zone). Here, when PCSX2 can copy the block on the GPU (a 32-bit colour target
++// holding all of it), the copy is recorded at this point of the GIF stream and the transfer is over for the GS; the
++// pixels are fetched with _collect, which waits only if the GPU has not passed the copy yet (a field later it has).
++// Otherwise the pixels are read at once, as rrv_pcsx2_gs_bridge_read_local_memory reads them, and kept for _collect.
++// `byte_count` is the whole transfer. Returns a ticket (non-zero; *on_gpu 1 when copied on the GPU), or 0 with
++// `error` set (a refused transfer, or 8 reads already waiting to be collected). Local memory is not updated.
++RRV_PCSX2_GS_BRIDGE_API uint32_t rrv_pcsx2_gs_bridge_read_local_memory_begin(
++    RrvPcsx2GsBridge* bridge, uint32_t byte_count,
++    uint64_t bitbltbuf, uint64_t trxpos, uint64_t trxreg,
++    uint32_t* on_gpu, char* error, uint32_t error_capacity);
++RRV_PCSX2_GS_BRIDGE_API int rrv_pcsx2_gs_bridge_read_local_memory_collect(
++    RrvPcsx2GsBridge* bridge, uint32_t ticket, uint8_t* dst, uint32_t byte_count,
++    char* error, uint32_t error_capacity);
++
+ // Copy the complete, native-order 4 MiB GS local-memory image.  These calls
+ // are synchronous and must share the bridge's single serialized GS execution
+ // context with GIF submission and field transitions.
+@@ -384,6 +400,17 @@ typedef struct RrvPcsx2GsBridgeUi {
+     void (*set_integer_scaling)(int enabled);
+     void (*set_fxaa)(int enabled);
+     int (*set_cas)(int sharpness); // 0 = off, 1..100
++    // [tc3-recomp] Raw drawing in drawable pixels, over the picture and under
++    // any ImGui window. Present only when struct_size covers them. Colours are
++    // 0xAABBGGRR. xy8 is four corners, clockwise. A font is loaded once from a
++    // TTF file and drawn at any pixel size.
++    void (*draw_quad)(const float* xy8, uint32_t abgr);
++    void* (*font_load)(const char* path);
++    void (*draw_text)(void* font, float pixels, float x, float y, uint32_t abgr, const char* text);
++    float (*text_width)(void* font, float pixels, const char* text);
++    // [tc3-recomp] Triangles with a colour at each corner (blended across the triangle, no edge smoothing added):
++    // xy holds 2 floats and abgr one colour for each of `vertices` corners, three corners a triangle.
++    void (*draw_triangles)(const float* xy, const uint32_t* abgr, int vertices);
+ } RrvPcsx2GsBridgeUi;
+ 
+ typedef void (*RrvPcsx2GsBridgeOverlayFrame)(void* context, const RrvPcsx2GsBridgeUi* ui);
+@@ -404,6 +431,57 @@ RRV_PCSX2_GS_BRIDGE_API int rrv_pcsx2_gs_bridge_get_stats(
+     RrvPcsx2GsBridge* bridge, RrvPcsx2GsBridgeStats* stats,
+     char* error, uint32_t error_capacity);
+ 
++// [tc3-recomp] 2026-11-26: the pipeline list (Vulkan renderer only). PCSX2 builds the GPU pipeline for a combination
++// of drawing state the first time a draw needs it, a shader compile and a pipeline build of up to tens of
++// milliseconds on a new PC or after a driver update, in the middle of play. The list file holds every combination
++// the game has used, so that a launch can build them all before play. Both run on the thread that owns the bridge.
++// _open reads the list at `path` (one written by another build of the bridge is put aside as <path>.old) and keeps
++// it open: each pipeline built from then on that is not listed is added at once. Returns the number listed, or -1
++// (no Vulkan renderer, or the file cannot be read or written). Call it again after making a new bridge: building
++// starts over for that renderer.
++// _precompile builds listed pipelines not built yet, until `budget_ms` has passed (0: all of them), and gives how many
++// of the list are done. Returns 1 when all are, 0 when more remain, -1 without an open list or a Vulkan renderer.
++// _status fills `status` (struct_size set by the caller); returns 1 with a list in use, 0 without, -1 on bad arguments.
++// A list that cannot be written is still built from (read_only); one written by another bridge build is renamed
++// <path>.<date>-<time>.old, never deleted, and a new one begins (set_aside, and a WARNING in the log).
++// Environment, read when the bridge is made: TC3_PCSX2_GS_DATA_DIR=<folder> is PCSX2's data folder (its caches in
++// <folder>\cache) instead of Documents\PCSX2.
++typedef struct RrvPcsx2GsBridgePipelineListStatus {
++    uint32_t struct_size; // set by the caller
++    uint32_t entries;     // listed now
++    uint32_t built;       // listed and built for the current renderer
++    uint32_t skipped;     // listed but not built for it (not for this graphics card, or the build failed)
++    uint32_t added;       // built for the first time this run and written to the list
++    uint32_t unsaved;     // built for the first time this run but not written (read-only, or a write failed)
++    uint32_t read_only;   // 1: the list cannot be written; it is still built from
++    uint32_t set_aside;   // 1: a list from another bridge build was renamed this run and a new one begun
++    uint64_t signature;   // the selector layout's signature, as in the file's header
++} RrvPcsx2GsBridgePipelineListStatus;
++RRV_PCSX2_GS_BRIDGE_API int rrv_pcsx2_gs_bridge_pipeline_list_open(RrvPcsx2GsBridge* bridge, const char* path);
++RRV_PCSX2_GS_BRIDGE_API int rrv_pcsx2_gs_bridge_pipeline_list_precompile(
++    RrvPcsx2GsBridge* bridge, uint32_t budget_ms, uint32_t* done, uint32_t* total);
++RRV_PCSX2_GS_BRIDGE_API int rrv_pcsx2_gs_bridge_pipeline_list_status(
++    RrvPcsx2GsBridge* bridge, RrvPcsx2GsBridgePipelineListStatus* status);
++
++/* TC3 (2026-12-01): when presented pictures reached the display. Needs RRV_PCSX2_GS_PRESENT_FEEDBACK=1 in the
++ * environment when the renderer is made, the Vulkan renderer, and VK_KHR_present_id + VK_KHR_present_wait on the
++ * device (state->in_use says whether it is running). Fills up to max entries shown since the last call, oldest
++ * first, and returns how many. Times are std::chrono::steady_clock nanoseconds: present_ns when vkQueuePresentKHR
++ * was called, shown_ns when vkWaitForPresentKHR returned for that present. Call on the thread that calls vsync. */
++typedef struct RrvPcsx2GsBridgePresentShown {
++    uint64_t id;
++    uint64_t present_ns;
++    uint64_t shown_ns;
++} RrvPcsx2GsBridgePresentShown;
++typedef struct RrvPcsx2GsBridgePresentFeedback {
++    uint64_t timed_out;  /* waits that gave up (200 ms) */
++    uint64_t failed;     /* waits that ended in an error */
++    uint32_t in_use;
++    uint32_t reserved;
++} RrvPcsx2GsBridgePresentFeedback;
++RRV_PCSX2_GS_BRIDGE_API uint32_t rrv_pcsx2_gs_bridge_present_feedback(
++    RrvPcsx2GsBridge* bridge, RrvPcsx2GsBridgePresentShown* out, uint32_t max, RrvPcsx2GsBridgePresentFeedback* state);
++
+ #ifdef __cplusplus
+ } // extern "C"
+ #endif

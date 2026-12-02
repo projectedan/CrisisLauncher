@@ -1,0 +1,13 @@
+#pragma once
+#include <cstdint>
+// [cz-recomp] 2026-11-26: see <cstdint> here.
+#ifndef offsetof
+#define offsetof(type, member) __builtin_offsetof(type, member)
+#endif
+#ifndef NULL
+#define NULL 0 // as Microsoft's vcruntime.h has it for C++
+#endif
+namespace std {
+using nullptr_t = decltype(nullptr);
+enum class byte : unsigned char {};
+}  // namespace std

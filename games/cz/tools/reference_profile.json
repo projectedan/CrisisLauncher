@@ -1,0 +1,21 @@
+{
+  "id": "tc3-reference-2026-11-12-r1",
+  "description": "720p Vulkan reference; verified CPU gains and bounded-queue backpressure; known rendering and movie faults retained",
+  "environment": {
+    "TC3_GS_720P": "1",
+    "TC3_GS_VULKAN_LIVE": "1",
+    "TC3_VU1_COMPILED": "1",
+    "TC3_VU0_NATIVE": "1",
+    "TC3_VU_SPARSE": "1",
+    "TC3_IOP_SINGLE_SCAN": "1",
+    "TC3_IOP_IDLE_CACHE": "1",
+    "TC3_VU1_EXTENDED": "1",
+    "TC3_VIF_UNPACK_FAST": "1",
+    "TC3_VU1_READY_PROOF": "1",
+    "TC3_VU_DECODE_REUSE": "1",
+    "TC3_SIF_DMA_QUIET": "1",
+    "TC3_GS_BACKPRESSURE": "1",
+    "TC3_GS_VK_VALIDATION": "0",
+    "VK_LOADER_LAYERS_DISABLE": "~implicit~"
+  }
+}

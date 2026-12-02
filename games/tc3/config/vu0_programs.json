@@ -1,0 +1,59 @@
+{
+ "about": "tools/vu0_from_disc.py: where each VU0 program is in the executable",
+ "programs": [
+  {
+   "name": "vu0_0000_i0",
+   "entry": 0,
+   "start": 0,
+   "length": 408,
+   "cycles": 52,
+   "hash": 11797060901287600739,
+   "elf_offset": 1868128
+  },
+  {
+   "name": "vu0_0080_i1",
+   "entry": 128,
+   "start": 128,
+   "length": 64,
+   "cycles": 11,
+   "hash": 12847717685398263890,
+   "elf_offset": 1780656
+  },
+  {
+   "name": "vu0_0100_i2",
+   "entry": 256,
+   "start": 256,
+   "length": 64,
+   "cycles": 11,
+   "hash": 17112077046308388237,
+   "elf_offset": 1780728
+  },
+  {
+   "name": "vu0_0180_i3",
+   "entry": 384,
+   "start": 384,
+   "length": 104,
+   "cycles": 256,
+   "hash": 2305298483323465166,
+   "elf_offset": 1780800
+  },
+  {
+   "name": "vu0_0000_i4",
+   "entry": 0,
+   "start": 0,
+   "length": 88,
+   "cycles": 14,
+   "hash": 11967875127379219981,
+   "elf_offset": 1780560
+  },
+  {
+   "name": "vu0_0200_i5",
+   "entry": 512,
+   "start": 512,
+   "length": 120,
+   "cycles": 256,
+   "hash": 2289345914286661357,
+   "elf_offset": 1780912
+  }
+ ]
+}

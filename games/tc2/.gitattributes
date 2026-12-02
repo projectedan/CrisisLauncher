@@ -1,0 +1,2 @@
+# The pipeline list (tc3_gs_pcsx2.cpp, precompilePipelines) is binary: git must never touch its bytes.
+config/pcsx2_pipelines.bin binary

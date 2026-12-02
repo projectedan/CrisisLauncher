@@ -1,0 +1,13 @@
+LIBRARY "tc3-pcsx2-spu2"
+EXPORTS
+    rrv_spu2_create
+    rrv_spu2_destroy
+    rrv_spu2_write16
+    rrv_spu2_read16
+    rrv_spu2_dma_write
+    rrv_spu2_dma_read
+    rrv_spu2_advance
+    rrv_spu2_sync
+    rrv_spu2_pull_output
+    rrv_spu2_get_stats
+    rrv_spu2_state_hash

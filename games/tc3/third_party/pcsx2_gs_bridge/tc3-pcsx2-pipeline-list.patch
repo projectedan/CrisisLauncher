@@ -1,0 +1,126 @@
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+index 2bda834..8eeba3d 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+@@ -55,6 +55,9 @@ enum : u32
+ static u32 s_debug_scope_depth = 0;
+ #endif
+ 
++// [tc3-recomp] 2026-11-26: set by the bridge; told of every draw pipeline GetTFXPipeline builds (end of this file).
++void (*g_rrv_pipeline_created)(const void* key, u32 size) = nullptr;
++
+ static bool IsDATEModePrimIDInit(u32 flag)
+ {
+ 	return flag == 1 || flag == 2;
+@@ -5210,6 +5213,9 @@ VkPipeline GSDeviceVK::GetTFXPipeline(const PipelineSelector& p)
+ 	{
+ 		pipeline = CreateTFXPipeline(p);
+ 		m_tfx_pipelines.emplace(p, pipeline);
++		// [tc3-recomp] a new pipeline goes into the bridge's pipeline list (end of this file)
++		if (pipeline != VK_NULL_HANDLE && g_rrv_pipeline_created)
++			g_rrv_pipeline_created(&p, sizeof(p));
+ 	}
+ 	if (pipeline != VK_NULL_HANDLE)
+ 	{
+@@ -6437,6 +6443,7 @@ void GSDeviceVK::RenderHW(GSHWDrawConfig& config)
+ 			SetBlendConstants(config.blend_multi_pass.blend.constant);
+ 
+ 		pipe.bs = config.blend_multi_pass.blend;
++		pipe.bs.constant = 0; // [tc3-recomp] as UpdateHWPipelineSelector: the constant is dynamic state, not the pipeline's
+ 		pipe.ps.no_color1 = config.blend_multi_pass.no_color1;
+ 		pipe.ps.blend_hw = config.blend_multi_pass.blend_hw;
+ 		pipe.ps.dither = config.blend_multi_pass.dither;
+@@ -6461,6 +6468,7 @@ void GSDeviceVK::RenderHW(GSHWDrawConfig& config)
+ 		pipe.cms = config.alpha_second_pass.colormask;
+ 		pipe.dss = config.alpha_second_pass.depth;
+ 		pipe.bs = config.blend;
++		pipe.bs.constant = 0; // [tc3-recomp] as above: the same pipeline whatever the constant, no new one per value
+ 		if (BindDrawPipeline(pipe))
+ 		{
+ 			SendHWDraw(config, pipe.IsRTFeedbackLoop() ? draw_rt : nullptr, pipe.IsDepthFeedbackLoop() ? draw_ds : nullptr,
+@@ -6697,3 +6705,70 @@ void GSRrvSubmitNowVK()
+ 	if (g_gs_device && g_gs_device->GetRenderAPI() == RenderAPI::Vulkan)
+ 		GSDeviceVK::GetInstance()->ExecuteCommandBuffer(false);
+ }
++
++// [tc3-recomp] 2026-11-26: the bridge's pipeline list (rrv_pcsx2_gs_bridge_pipeline_list_*, bridge.cpp). A draw
++// pipeline is built the first time a draw needs its combination of state: shaders compiled to SPIR-V (unless the shader
++// cache has them), then the pipeline (unless the driver's pipeline cache has it), 5-70 ms at a time on a cold cache,
++// during play. The bridge keeps every selector built here in a file, and the next launch builds them all first.
++
++// What gives a recorded selector its meaning: the layout of PipelineSelector and the selectors inside it. That changes
++// only with the PCSX2 tree (its git hash) or a patch that adds or moves selector fields; a change to the shaders alone
++// keeps every list (2026-11-26: the first version hashed the draw shader's source too, which would have set aside the
++// user's recorded lists on any shader fix). A list with another signature is set aside (bridge.cpp). After updating
++// PCSX2 or Fukami's patches: compare the selector structs, and if they changed, bump the layout number below and
++// convert or re-record the lists on purpose (E:\Download\Porting\tools\pipeline_list.py).
++u64 GSDeviceVK::RrvPipelineListSignature() const
++{
++	u64 hash = 0xcbf29ce484222325ull; // FNV-1a
++	const auto add = [&hash](const void* data, size_t size) {
++		for (size_t i = 0; i < size; i++)
++			hash = (hash ^ static_cast<const u8*>(data)[i]) * 0x100000001b3ull;
++	};
++	add(BuildVersion::GitHash, std::strlen(BuildVersion::GitHash));
++	const u32 layout[7] = {static_cast<u32>(sizeof(PipelineSelector)), static_cast<u32>(sizeof(GSHWDrawConfig::PSSelector)),
++		static_cast<u32>(sizeof(GSHWDrawConfig::VSSelector)), static_cast<u32>(sizeof(GSHWDrawConfig::BlendState)),
++		static_cast<u32>(sizeof(GSHWDrawConfig::DepthStencilSelector)), static_cast<u32>(sizeof(GSHWDrawConfig::ColorMaskSelector)),
++		2u /* layout number */};
++	add(layout, sizeof(layout));
++	return hash;
++}
++
++// A selector read back from the list. It was written by this build, but it comes from a file: the fields that index
++// tables in CreateTFXPipeline are checked, and a selector for raster-order views is skipped on a device without them
++// (a list may come from another graphics card).
++bool GSDeviceVK::RrvBuildRecordedPipeline(const PipelineSelector& p)
++{
++	if (p.topology > static_cast<u32>(GSHWDrawConfig::Topology::Triangle) || p.bs.op > 2)
++		return false;
++	if ((p.ps.HasColorROV() || p.ps.HasDepthROV()) && !m_features.rov)
++		return false;
++	return GetTFXPipeline(p) != VK_NULL_HANDLE;
++}
++
++// 1: built (or there already), 0: not a usable selector or the build failed, -1: no Vulkan renderer.
++int GSRrvBuildPipelineVK(const void* key, u32 size)
++{
++	if (!g_gs_device || g_gs_device->GetRenderAPI() != RenderAPI::Vulkan)
++		return -1;
++	if (!key || size != sizeof(GSDeviceVK::PipelineSelector))
++		return 0;
++	GSDeviceVK::PipelineSelector p;
++	std::memcpy(&p, key, sizeof(p));
++	return GSDeviceVK::GetInstance()->RrvBuildRecordedPipeline(p) ? 1 : 0;
++}
++
++// 0 without a Vulkan renderer.
++u64 GSRrvPipelineListSignatureVK()
++{
++	if (!g_gs_device || g_gs_device->GetRenderAPI() != RenderAPI::Vulkan)
++		return 0;
++	return GSDeviceVK::GetInstance()->RrvPipelineListSignature();
++}
++
++// Writes the driver's pipeline cache now (PCSX2 writes it only when the renderer closes), so what a precompile
++// built is kept even if the run ends without closing it. Skips the write when the size has not changed.
++void GSRrvFlushPipelineCacheVK()
++{
++	if (g_gs_device && g_gs_device->GetRenderAPI() == RenderAPI::Vulkan && g_vulkan_shader_cache)
++		g_vulkan_shader_cache->FlushPipelineCache();
++}
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
+index c26dd76..0cd84ad 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
+@@ -382,6 +382,10 @@ public:
+ 		}
+ 	};
+ 
++	// [tc3-recomp] 2026-11-26: the bridge's pipeline list (GSRrvBuildPipelineVK at the end of GSDeviceVK.cpp).
++	bool RrvBuildRecordedPipeline(const PipelineSelector& p);
++	u64 RrvPipelineListSignature() const;
++
+ 	enum : u32
+ 	{
+ 		NUM_TFX_DYNAMIC_OFFSETS = 2,

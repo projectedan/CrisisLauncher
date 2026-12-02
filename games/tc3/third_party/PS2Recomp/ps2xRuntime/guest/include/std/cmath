@@ -1,0 +1,84 @@
+#pragma once
+// [cz-recomp] 2026-11-26: see <cstdint> here. The maths the game code uses, declared as Microsoft's headers declare
+// them for x64 and clang (UCRT corecrt_math.h, MSVC <cmath>, <cstdlib>), so the game code compiles to the same
+// instructions as in the runtime build (logs\split, compare_asm.py): the same inline wrappers, the same builtins, and
+// the same C runtime functions where a call stays (the square root's error path, signbit's _fdsign / _dsign), which
+// the DLL imports from Windows' own C runtime (api-ms-win-crt-math-l1-1-0.dll), as the executable does
+// (guest/lib/crt_math.def). Only these: anything else fails to compile, which is the sign to add it the same way.
+#include <cstdlib>
+
+#define _HUGE_ENUF 1e+300
+#define INFINITY ((float)(_HUGE_ENUF * _HUGE_ENUF))
+#define HUGE_VAL ((double)INFINITY)
+#define HUGE_VALF ((float)INFINITY)
+#define NAN (__builtin_nanf("0"))
+
+#define FP_SUBNORMAL (-2)
+#define FP_NORMAL (-1)
+#define FP_ZERO 0
+#define FP_INFINITE 1
+#define FP_NAN 2
+
+extern "C" {
+double __cdecl fabs(double _X);
+double __cdecl sqrt(double _X);
+__declspec(dllimport) double __cdecl ceil(double _X);
+__declspec(dllimport) double __cdecl floor(double _X);
+__declspec(dllimport) double __cdecl round(double _X);
+__declspec(dllimport) double __cdecl trunc(double _X);
+__declspec(dllimport) float __cdecl ceilf(float _X);
+__declspec(dllimport) float __cdecl floorf(float _X);
+__declspec(dllimport) float __cdecl roundf(float _X);
+__declspec(dllimport) float __cdecl truncf(float _X);
+__declspec(dllimport) float __cdecl sqrtf(float _X);
+__declspec(dllimport) int __cdecl _dsign(double _X);
+__declspec(dllimport) int __cdecl _fdsign(float _X);
+__declspec(dllimport) int __cdecl _ldsign(long double _X);
+// fabsf: UCRT's inline wrapper, defined in <cstdlib> here (included above)
+}
+
+extern "C++" {
+// UCRT corecrt_math.h
+inline int fpclassify(float _X) throw() { return __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, _X); }
+inline int fpclassify(double _X) throw() { return __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, _X); }
+inline int fpclassify(long double _X) throw() { return __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, _X); }
+inline bool signbit(float _X) throw() { return _fdsign(_X) != 0; }
+inline bool signbit(double _X) throw() { return _dsign(_X) != 0; }
+inline bool signbit(long double _X) throw() { return _ldsign(_X) != 0; }
+// MSVC <cmath>, the float overloads (clang)
+inline float fabs(float _Xx) noexcept { return ::fabsf(_Xx); }
+inline float sqrt(float _Xx) noexcept { return ::sqrtf(_Xx); }
+inline float ceil(float _Xx) noexcept { return __builtin_ceilf(_Xx); }
+inline float floor(float _Xx) noexcept { return __builtin_floorf(_Xx); }
+inline float round(float _Xx) noexcept { return __builtin_roundf(_Xx); }
+inline float trunc(float _Xx) noexcept { return __builtin_truncf(_Xx); }
+// MSVC <cmath>, _CLANG_BUILTIN1
+#define PS2_GUEST_CLASSIFY(NAME)                                                     \
+    inline bool NAME(float _Xx) noexcept { return __builtin_##NAME(_Xx); }          \
+    inline bool NAME(double _Xx) noexcept { return __builtin_##NAME(_Xx); }         \
+    inline bool NAME(long double _Xx) noexcept { return __builtin_##NAME(_Xx); }
+PS2_GUEST_CLASSIFY(isfinite)
+PS2_GUEST_CLASSIFY(isinf)
+PS2_GUEST_CLASSIFY(isnan)
+#undef PS2_GUEST_CLASSIFY
+}
+
+namespace std {
+using ::ceil;
+using ::ceilf;
+using ::fabs;
+using ::fabsf;
+using ::floor;
+using ::floorf;
+using ::fpclassify;
+using ::isfinite;
+using ::isinf;
+using ::isnan;
+using ::round;
+using ::roundf;
+using ::signbit;
+using ::sqrt;
+using ::sqrtf;
+using ::trunc;
+using ::truncf;
+}  // namespace std
