@@ -1,5 +1,5 @@
 This snapshot was assembled from these commits of the working repositories:
-launcher  f8ab8e3  CrisisLauncher
+launcher  b827bae  CrisisLauncher
 games/tc2  1e3bc2c  TimeCrisis2-Recomp
 games/tc3  0cc42fb  TimeCrisis3-Recomp
 games/cz  3aa787c  CrisisZone-Recomp

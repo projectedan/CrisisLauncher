@@ -23,6 +23,12 @@ if ($gaps) { "DRAFT: the notices still have $($gaps.Count) open places; this pac
 if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 New-Item -ItemType Directory -Force $out, "$out\games", "$out\shared" | Out-Null
 Copy-Item "$root\out\build\CrisisLauncher.exe", "$root\out\build\SDL3.dll", "$root\LICENSE", "$root\README.md", "$root\THIRD_PARTY.md" $out
+# the README's banner is a picture in the source repository (docs\images); the package has no such file, so its README
+# goes without that line
+$readme = [IO.File]::ReadAllText("$out\README.md")
+$plain = [regex]::Replace($readme, '\A!\[[^\r\n]*\]\(docs/images/banner\.png\)\r?\n\r?\n', '')
+if ($plain -eq $readme -or $plain -match 'docs/images/') { throw 'the README''s banner line was not found at its top, or another picture is named: see tools\package.ps1' }
+[IO.File]::WriteAllText("$out\README.md", $plain, (New-Object Text.UTF8Encoding $false))
 Copy-Item "$root\assets" "$out\assets" -Recurse
 Copy-Item "$root\licenses" "$out\licenses" -Recurse
 Remove-Item "$out\assets\launcher.rc", "$out\assets\launcher.ico" -ErrorAction SilentlyContinue      # built into the exe
