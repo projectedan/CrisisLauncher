@@ -1,3 +1,5 @@
+![Crisis Launcher: Time Crisis II, Time Crisis 3 and Crisis Zone on PC](docs/images/banner.png)
+
 # Crisis Launcher
 
 One launcher for three unofficial PC ports of Namco's PlayStation 2 light-gun games:

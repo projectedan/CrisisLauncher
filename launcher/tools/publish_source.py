@@ -4,7 +4,7 @@
 
 The working repositories keep their own histories and stay on this PC; the public one is a snapshot of what each has
 committed (HEAD, not the working folder), so each release is one commit there. Layout:
-    README.md, LICENSE, THIRD_PARTY.md, licenses/     from the launcher
+    README.md, LICENSE, THIRD_PARTY.md, licenses/, docs/   from the launcher (docs/ holds the README's pictures)
     launcher/                                         the rest of the launcher
     games/tc2, games/tc3, games/cz                    the ports
 Left out: working notes (CLAUDE.md, GOALS.md, handovers) and the PS Vita system files PS2Recomp's source carries.
@@ -48,7 +48,7 @@ def main():
             for member in tar:
                 if not member.isfile(): continue
                 if LEFT_OUT.search(member.name): left += 1; continue
-                top = sub == 'launcher' and (member.name in TOP or member.name.startswith('licenses/'))
+                top = sub == 'launcher' and (member.name in TOP or member.name.startswith(('licenses/', 'docs/')))
                 target = os.path.join(out, *(member.name if top else sub + '/' + member.name).split('/'))
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 with open(target, 'wb') as f: f.write(tar.extractfile(member).read())
