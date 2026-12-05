@@ -84,6 +84,8 @@ linked as separate DLLs, which you may replace with your own build of the same v
 | The vertex-program generators (`third_party\vu1_codegen`, and `vu0_codegen` in two of the games) | GPL | `COPYING` and `UPSTREAM.md` beside each |
 | Quick Menu fonts (Barlow Condensed, Share Tech Mono) | SIL Open Font License 1.1 | `third_party\quickmenu_assets\fonts\*\OFL.txt` |
 | Quick Menu sound (Kenney's Interface Sounds) | CC0 | `third_party\quickmenu_assets\sounds\LICENSE.txt` |
+| The gun shown in the player's hand in VR: "Namco Arcade Gun" by Martoscar (https://sketchfab.com/3d-models/namco-arcade-gun-15fbd5b9add94a34b5c21746e3dd32be), converted to the port's own mesh format | CC BY 4.0 | `third_party\quickmenu_assets\vr\CREDITS.txt` |
+| OpenXR headers by The Khronos Group, compiled into the port for Play in VR | Apache-2.0 or MIT | `shared\openxr\LICENSE` |
 
 ## Shared by the three games (`shared\`)
 
@@ -91,6 +93,7 @@ linked as separate DLLs, which you may replace with your own build of the same v
 |---|---|---|
 | LLVM 22.1.3 (clang-cl, lld-link and clang's headers), builds each game's code once | Apache-2.0 with LLVM exceptions | `shared\llvm\LICENSE.TXT` |
 | Python 3.15 (embedded), runs the install scripts | Python Software Foundation License | `shared\python\LICENSE.txt` |
+| OpenXR loader 1.1.65 by The Khronos Group (`shared\openxr\openxr_loader.dll`), speaks to a VR headset's software for Play in VR | Apache-2.0 or MIT | `shared\openxr\LICENSE` |
 
 ## The Linux archive only (`crisis-launcher.sh`, `icons/`, `proton/`)
 

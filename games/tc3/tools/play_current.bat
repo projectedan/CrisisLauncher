@@ -94,6 +94,9 @@ if /i "%~1"=="profile" set DL=%DL%,RRV_PCSX2_GS_PERF=1
 rem testsave (test, 2026-11-24): the memory card from saves_test instead of saves (your own saves untouched), e.g. a
 rem downloaded save unpacked with E:\Download\Porting\tools\max_to_card.py, to reach later parts of the game quickly.
 if /i "%~1"=="testsave" set DL=%DL%,TC3_SAVES=%HERE%..\saves_test
+rem vr (test, 2026-12-03): the picture on a virtual screen in a headset (OpenXR; src\game\tc3_vr.cpp). Needs
+rem openxr_loader.dll beside the exe (copied by hand from E:\Download\Porting\tools\downloads\openxr\sdk\x64\bin).
+if /i "%~1"=="vr" set DL=%DL%,TC3_VR=1
 if /i "%~1"=="recprofile" set RECPROFILE=,TC3_REC_PROFILE=1
 rem Two corrections from Time Crisis II's engine, ON by default since 2026-11-20 (the user: "Everything looked correct"):
 rem   notexfix   image data after a complete DIRECT read raw, as before (TC2_VIF1_IMAGE_RAW=1): texture uploads

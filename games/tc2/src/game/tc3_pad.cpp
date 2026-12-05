@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <xinput.h>
 #include "tc3_pad.h"
+#include "tc3_settings.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -106,6 +107,23 @@ bool readXInput(int& slot, Clock::time_point& looked, Tc3Pad& pad) {
     return true;
 }
 
+// GYRO HOLD (GitHub issue 5, a DualShock held upright in one hand like a spray can): which of the controller's own
+// turning rates aim. SDL's axes for a controller: x to its right, y out of its face (up, held flat), z towards the
+// player; `aboutX`, `aboutY`, `aboutZ` are rad/s about them by the right-hand rule. Held flat, about x is pitch
+// (nose up) and about y is yaw (to the left).
+//   Upright in the right hand, its right end points up: x is the world's up, so a turn to the left is about x.
+//   Its face then looks somewhere between the player's left (rolled over from flat) and the player (the issue's
+//   picture), by an angle t: the world's side-to-side axis is -cos(t) y + sin(t) z. Nose up is taken as -y + z,
+//   which is right for every t between the two (1 to 1.4 times the turn), at the price of a twist about the line
+//   of aim leaking in as up or down away from 45 degrees.
+//   Upright in the left hand, its left end up: the mirror of that (-x, and y - z).
+// Worked out on paper; the directions are to be checked with a controller in the hand.
+void heldRates(float aboutX, float aboutY, float aboutZ, float& yawRate, float& pitchRate) {
+    const int hold = tc3Settings().padGyroHold.load(std::memory_order_relaxed);
+    if (hold == 1) { yawRate = aboutX; pitchRate = -aboutY + aboutZ; }
+    else if (hold == 2) { yawRate = -aboutX; pitchRate = aboutY - aboutZ; }
+    else { yawRate = aboutY; pitchRate = aboutX; }
+}
 void reader() {
     const bool haveSdl = loadSdl() && (sdl.SetHint("SDL_JOYSTICK_THREAD", "1"), sdl.Init(0x00002000u));   // SDL_INIT_GAMEPAD
     std::fprintf(stderr, "[pad] %s\n", haveSdl ? "SDL 3 for controllers" : "SDL 3 not available: XInput only, no gyro"); std::fflush(stderr);
@@ -156,8 +174,10 @@ void reader() {
                 float rate[3] = {};
                 const bool sensed = gyro && sdl.GetGamepadSensorData(opened, kSensorGyro, rate, 3);
                 if (sensed) {    // rad/s about x (pitch), y (yaw), z (roll)
-                    if (std::fabs(rate[1]) > 0.02f) yaw += rate[1] * dt;
-                    if (std::fabs(rate[0]) > 0.02f) pitch += rate[0] * dt;
+                    float yawRate = 0, pitchRate = 0;
+                    heldRates(rate[0], rate[1], rate[2], yawRate, pitchRate);
+                    if (std::fabs(yawRate) > 0.02f) yaw += yawRate * dt;
+                    if (std::fabs(pitchRate) > 0.02f) pitch += pitchRate * dt;
                 }
                 // Diagnostic (TC3_AIM_TRACE=1, with tc3_guncon.cpp's aim trace): once a second, how many gyroscope
                 // readings came, how many were all zero (a sensor that stopped), the largest turn rate, and whether a
@@ -253,7 +273,10 @@ bool tc3PadRead(Tc3Pad& pad) {
             if (t < s.t) break;
             pad.lx = s.lx; pad.ly = s.ly; pad.buttons = static_cast<uint16_t>(s.buttons);
             const double until = i + 1 < g_script.size() ? std::fmin(t, g_script[i + 1].t) : t;
-            pad.gyro = pad.gyro || s.gyro; pad.yaw += s.yaw * (until - s.t); pad.pitch += s.pitch * (until - s.t);
+            // the script's two rates are the controller's own (about its y, about its x): GYRO HOLD turns them too
+            float yawRate = 0, pitchRate = 0;
+            heldRates(s.pitch, s.yaw, 0.0f, yawRate, pitchRate);
+            pad.gyro = pad.gyro || s.gyro; pad.yaw += yawRate * (until - s.t); pad.pitch += pitchRate * (until - s.t);
         }
         return true;
     }

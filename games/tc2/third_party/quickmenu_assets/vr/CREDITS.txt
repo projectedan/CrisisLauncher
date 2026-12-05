@@ -1,0 +1,12 @@
+gun_arcade.mesh
+
+"Namco Arcade Gun" by Martoscar (https://sketchfab.com/Martoscar)
+https://sketchfab.com/3d-models/namco-arcade-gun-15fbd5b9add94a34b5c21746e3dd32be
+Licensed under Creative Commons Attribution 4.0 International (CC BY 4.0):
+http://creativecommons.org/licenses/by/4.0/
+
+Changes: converted from the model's .glb to this port's own mesh format (positions, normals and triangle indices
+only; its colours, textures and materials are not carried over), turned into a VR controller's aim axes and moved so
+that the barrel lies on the line of aim. Drawn in flat colours chosen by the port.
+
+The model depicts a light gun designed by Namco. This port is unofficial and not affiliated with Bandai Namco.

@@ -92,6 +92,9 @@ if /i "%~1"=="blend5" set DL=%DL%,RRV_PCSX2_GS_BLEND=5
 rem testsave (test, 2026-11-25): the memory card from saves_test instead of saves (your own saves untouched), e.g. a
 rem downloaded save unpacked with E:\Download\Porting\tools\max_to_card.py, to reach later parts of the game quickly.
 if /i "%~1"=="testsave" set DL=%DL%,TC3_SAVES=%HERE%..\saves_test
+rem vr (test, 2026-12-03): the picture on a virtual screen in a headset (OpenXR; src\game\tc3_vr.cpp). Needs
+rem openxr_loader.dll beside the exe (copied by hand from E:\Download\Porting\tools\downloads\openxr\sdk\x64\bin).
+if /i "%~1"=="vr" set DL=%DL%,TC3_VR=1
 rem rt0 (test, 2026-11-26): "texture inside render target" off, as before 2026-11-26 (now 2, PCSX2's value for this
 rem game: the bosses' textures), for a comparison.
 if /i "%~1"=="rt0" set DL=%DL%,RRV_PCSX2_GS_METAL_TEXTURE_INSIDE_RT=0

@@ -9,9 +9,12 @@
 #   LICENSE, README.md, THIRD_PARTY.md, licenses\  what the package carries and every licence text
 #   games\tc2, games\tc3, games\cz                   each game's kit, less the compiler and Python
 #   shared\llvm, shared\python                       one copy for all three (the install script and the launcher look here)
-param([string]$Version = '1.0.0', [switch]$NoZip, [switch]$Draft)
+#   shared\openxr                                    OpenXR's loader, for PLAY IN VR
+param([string]$Version = '', [switch]$NoZip, [switch]$Draft)
+# the version is the launcher's own (the file VERSION, built into it), unless one is given
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+if (-not $Version) { $Version = (Get-Content -LiteralPath (Join-Path $root 'VERSION') -TotalCount 1).Trim() }
 $out = Join-Path $root "out\release\CrisisLauncher"
 $games = [ordered]@{ tc2 = 'E:\Download\TimeCrisis2-Recomp'; tc3 = 'E:\Download\TimeCrisis3-Recomp'; cz = 'E:\Download\CrisisZone-Recomp' }
 foreach ($need in "$root\out\build\CrisisLauncher.exe", "$root\out\build\SDL3.dll", "$root\LICENSE", "$root\README.md", "$root\THIRD_PARTY.md") {
@@ -32,6 +35,11 @@ if ($plain -eq $readme -or $plain -match 'docs/images/') { throw 'the README''s 
 Copy-Item "$root\assets" "$out\assets" -Recurse
 Copy-Item "$root\licenses" "$out\licenses" -Recurse
 Remove-Item "$out\assets\launcher.rc", "$out\assets\launcher.ico" -ErrorAction SilentlyContinue      # built into the exe
+# OpenXR's loader, for PLAY IN VR: one copy the launcher names to the games (TC3_OPENXR_DIR), with its licence
+$openxr = 'E:\Download\Porting\tools\downloads\openxr\sdk'
+foreach ($need in "$openxr\x64\bin\openxr_loader.dll", "$openxr\share\doc\openxr\LICENSE") { if (-not (Test-Path -LiteralPath $need)) { throw "missing: $need" } }
+New-Item -ItemType Directory -Force "$out\shared\openxr" | Out-Null
+Copy-Item "$openxr\x64\bin\openxr_loader.dll", "$openxr\share\doc\openxr\LICENSE" "$out\shared\openxr"
 foreach ($id in $games.Keys) {
     $game = $games[$id]
     "kit: $id from $game"

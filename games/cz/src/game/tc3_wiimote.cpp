@@ -12,13 +12,18 @@
 //     joined with 1 + 2 does not come back by itself, and a remembered one cannot be joined again. This is the
 //     way Dolphin connects remotes; written here from the Windows Bluetooth API's documentation.
 //
-// What happens, on a thread of its own (the game never waits on the device):
-//   - every 2 s while there is no remote: the HID devices with Nintendo's vendor id 057E and product 0306 (Wii
-//     Remote) or 0330 (the -TR kind) are opened and asked for their status (report 15); the first that answers
-//     (report 20) is the remote. A DolphinBar shows four such devices whether remotes are on or not.
-//   - its first LED is lit, its camera is switched on (reports 13 and 1A, then the camera's registers at B00030,
-//     B00000, B0001A and B00033 written with report 16, 50 ms apart) in "extended" mode, and it is asked for
-//     report 33 continuously: buttons, accelerometer, four camera dots of 3 bytes each.
+// What happens (the game never waits on a device). Up to two remotes are read, remote 1 and remote 2 (GitHub issue
+// 12, 2026-12-05: two players with two remotes; before, the first remote that answered was the only one read).
+//   - a finder thread, every 2 s: the HID devices with Nintendo's vendor id 057E and product 0306 (Wii Remote) or
+//     0330 (the -TR kind) that are not being read already are opened, in the order of their paths (a DolphinBar's
+//     four places, MI_00 to MI_03, in the bar's own order), and asked for their status (report 15). Each that answers
+//     (report 20) gets a reader thread of its own. A DolphinBar shows four such devices whether remotes are on or not.
+//   - a reader switches the camera on (reports 13 and 1A, then the camera's registers at B00030, B00000, B0001A and
+//     B00033 written with report 16, 50 ms apart) in "extended" mode, and asks for report 33 continuously: buttons,
+//     accelerometer, four camera dots of 3 bytes each. At its first report 33 it is a remote: it takes the lowest
+//     free number (remote 1, then remote 2) and lights that LED; a third waits for a number to come free. The
+//     number is kept until the remote is gone, so remote 2 stays remote 2 (its player and its calibration) when
+//     remote 1 goes. Each reader has its own aim state and uses its own number's calibration.
 //   - each report 33: the buttons, and the pointer from the two dots of the sensor bar (see pointer()).
 //   - a status report (20) at any time, e.g. when something is plugged into the remote, stops the reports, so
 //     the request is sent again. No report for 1.5 s: the remote is taken for gone.
@@ -45,6 +50,7 @@
 // used like the real gun.
 //   TC3_WIIMOTE=0          do not look for a remote
 //   TC3_WIIMOTE_LOG=1      five times a second: buttons, the dots, the pointer (stderr)
+//   TC3_WIIMOTE_TEST=1     test: no devices are looked for; two made-up remotes instead (testRemotes)
 //   TC3_WIIMOTE_FLIP=x|y|xy   test: turn the pointer's sideways and/or up/down direction round
 #define NOMINMAX
 #include <windows.h>
@@ -61,6 +67,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 #pragma comment(lib, "hid.lib")
@@ -71,11 +78,11 @@ namespace {
 using Clock = std::chrono::steady_clock;
 std::once_flag g_started;
 std::mutex g_mutex;
-Tc3Wiimote g_remote;
-bool g_have = false;
+struct Slot { bool have = false; int via = 0; Tc3Wiimote state; };
+Slot g_slots[kTc3Remotes];                                   // remote 1 and remote 2 (under g_mutex)
+std::vector<std::string> g_reading;                          // the device paths that have a reader now (under g_mutex)
 std::atomic<bool> g_pairAsked{false};
-std::atomic<int> g_status{0};                                // tc3WiimoteStatus
-std::atomic<int> g_via{0};                                   // tc3WiimoteVia
+std::atomic<int> g_pairing{0};                               // the Bluetooth search: 0 none, 2 searching, 3 none found, 4 no Bluetooth, 5 connecting
 
 struct Device { HANDLE handle = INVALID_HANDLE_VALUE; DWORD in = 22, out = 22; bool bluetooth = false; };
 void close(Device& d) { if (d.handle != INVALID_HANDLE_VALUE) { CancelIo(d.handle); CloseHandle(d.handle); d.handle = INVALID_HANDLE_VALUE; } }
@@ -132,9 +139,11 @@ bool setUp(Device& d) {
     return requestReports(d) && ok;
 }
 
-// The HID devices that are Wii Remotes (or a DolphinBar's four places for one), opened.
-std::vector<Device> candidates() {
-    std::vector<Device> found;
+// The HID devices that are Wii Remotes (or a DolphinBar's four places for one) and have no reader yet, opened, in
+// the order of their paths.
+struct Candidate { std::string path; Device device; };
+std::vector<Candidate> candidates() {
+    std::vector<Candidate> found;
     GUID hid{};
     HidD_GetHidGuid(&hid);
     const HDEVINFO set = SetupDiGetClassDevsA(&hid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
@@ -148,6 +157,10 @@ std::vector<Device> candidates() {
         auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_A*>(buffer.data());
         detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A);
         if (!SetupDiGetDeviceInterfaceDetailA(set, &item, detail, need, nullptr, nullptr)) continue;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (std::find(g_reading.begin(), g_reading.end(), std::string(detail->DevicePath)) != g_reading.end()) continue;
+        }
         Device d;
         d.bluetooth = std::strstr(detail->DevicePath, "00001124") != nullptr;   // the HID-over-Bluetooth service's id is in the path
         d.handle = CreateFileA(detail->DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
@@ -160,40 +173,38 @@ std::vector<Device> candidates() {
             if (HidP_GetCaps(parsed, &caps) == HIDP_STATUS_SUCCESS) { if (caps.InputReportByteLength) d.in = caps.InputReportByteLength; if (caps.OutputReportByteLength) d.out = caps.OutputReportByteLength; }
             HidD_FreePreparsedData(parsed);
         }
-        found.push_back(d);
+        found.push_back(Candidate{detail->DevicePath, d});
     }
     SetupDiDestroyDeviceInfoList(set);
+    std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) { return a.path < b.path; });
     return found;
 }
-// The first candidate with a remote behind it: one that answers a status request.
-bool find(Device& remote) {
-    std::vector<Device> all = candidates();
-    bool got = false;
-    for (Device& d : all) {
-        if (!got) {
-            const uint8_t status[2] = {0x15, 0x00};
-            if (send(d, status, sizeof(status))) {
-                uint8_t report[64];
-                const auto until = Clock::now() + std::chrono::milliseconds(300);
-                while (!got && Clock::now() < until) {
-                    const int n = receive(d, report, sizeof(report), 100);
-                    if (n < 0) break;
-                    if (n > 0 && report[0] == 0x20) got = true;
-                }
-            }
-            if (got) { remote = d; continue; }
-        }
-        close(d);
+// Whether a remote is behind a candidate: it answers a status request.
+bool answers(Device& d) {
+    const uint8_t status[2] = {0x15, 0x00};
+    if (!send(d, status, sizeof(status))) return false;
+    uint8_t report[64];
+    const auto until = Clock::now() + std::chrono::milliseconds(300);
+    while (Clock::now() < until) {
+        const int n = receive(d, report, sizeof(report), 100);
+        if (n < 0) return false;
+        if (n > 0 && report[0] == 0x20) return true;
     }
-    return got;
+    return false;
 }
 
 struct Dot { double x, y; int size; };
+// What one remote's pointer remembers between reports (each remote its own).
+struct Aiming {
+    double halfX = 60.0, halfY = 0.0;                            // from the left dot to the middle, as last seen
+    Dot left{412, 384, 0}, right{612, 384, 0};
+    double apart = 0.0;                                          // between the bar's ends, as last seen
+};
 // Where the remote points, from the dots its camera sees. See the top of the file.
-bool pointer(const Dot* dots, int count, double& u, double& v) {
-    static double halfX = 60.0, halfY = 0.0;                     // from the left dot to the middle, as last seen
-    static Dot left{412, 384, 0}, right{612, 384, 0};
-    static double apart = 0.0;                                   // between the bar's ends, as last seen
+bool pointer(Aiming& aiming, const Dot* dots, int count, double& u, double& v) {
+    double& halfX = aiming.halfX; double& halfY = aiming.halfY;
+    Dot& left = aiming.left; Dot& right = aiming.right;
+    double& apart = aiming.apart;
     const auto gap = [](const Dot& p, const Dot& q) { return std::hypot(p.x - q.x, p.y - q.y); };
     // the best dot of a group: the largest, and between equals the nearest to `was`
     const auto best = [&](const Dot* group, int n, const Dot& was) {
@@ -228,14 +239,17 @@ bool pointer(const Dot* dots, int count, double& u, double& v) {
     u = -rx / 1024.0; v = ry / 768.0;                            // the raw pointer (p, q)
     return true;
 }
-// The raw pointer to a place in the picture: the calibration if there is one, else the standard reach.
-void place(double p, double q, double& u, double& v) {
+// The raw pointer to a place in the picture: that remote's calibration if it has one, else the standard reach.
+// which: 0 remote 1, 1 remote 2, -1 a remote with no number yet.
+void place(int which, double p, double q, double& u, double& v) {
     static const struct Flip { bool x = false, y = false; Flip() { if (const char* e = std::getenv("TC3_WIIMOTE_FLIP")) { x = std::strchr(e, 'x') != nullptr; y = std::strchr(e, 'y') != nullptr; } } } flip;
     constexpr double kReach = 2.0;
     Tc3Settings& settings = tc3Settings();
-    if (settings.wiiCalOn.load(std::memory_order_relaxed) == 1) {
+    const std::atomic<int>& on = which == 1 ? settings.wiiCalOn2 : settings.wiiCalOn;
+    const std::atomic<int>* cal = which == 1 ? settings.wiiCal2 : settings.wiiCal;
+    if (which >= 0 && on.load(std::memory_order_relaxed) == 1) {
         double c[6];
-        for (int i = 0; i < 6; ++i) c[i] = settings.wiiCal[i].load(std::memory_order_relaxed) / 1e6;
+        for (int i = 0; i < 6; ++i) c[i] = cal[i].load(std::memory_order_relaxed) / 1e6;
         u = c[0] + c[1] * p + c[2] * q; v = c[3] + c[4] * p + c[5] * q;
     } else {
         u = 0.5 + (flip.x ? -1.0 : 1.0) * kReach * p; v = 0.5 + (flip.y ? -1.0 : 1.0) * kReach * q;
@@ -286,48 +300,35 @@ int pair() {
     return radios ? handed : -1;
 }
 
-void reader() {
+// One remote, on a thread of its own, from its set-up until it is gone. See the top of the file.
+void reader(std::string path, Device remote) {
     static const bool log = [] { const char* e = std::getenv("TC3_WIIMOTE_LOG"); return e && e[0] == '1'; }();
-    Device remote;
-    auto looked = Clock::time_point{}, heard = Clock::now(), logged = Clock::time_point{};
+    const bool ok = setUp(remote);
+    int number = -1;                                             // remote 1 or 2 (0 or 1), once it sends a report 33
+    Aiming aiming;
+    auto heard = Clock::now(), logged = Clock::time_point{};
     double su = 0.5, sv = 0.5;
     bool pointed = false;
-    auto pointedAt = Clock::time_point{}, noticeUntil = Clock::time_point{};
+    auto pointedAt = Clock::time_point{};
     for (;;) {
-        if (remote.handle == INVALID_HANDLE_VALUE) {
-            { std::lock_guard<std::mutex> lock(g_mutex); g_have = false; g_remote = Tc3Wiimote{}; }
-            if (g_status.load() == 1) g_status = 0;
-            g_via = 0;
-            if (g_pairAsked.exchange(false)) {                   // the menu's CONNECT WII REMOTE
-                g_status = 2;
-                const int handed = pair();
-                g_status = handed < 0 ? 4 : handed == 0 ? 3 : 5;
-                noticeUntil = Clock::now() + std::chrono::seconds(handed > 0 ? 15 : 6);
-                looked = Clock::time_point{};
-            }
-            const auto now = Clock::now();
-            if (g_status.load() >= 3 && now > noticeUntil) g_status = 0;
-            // looked for every 2 s, every half second while Windows is connecting one
-            if (now - looked < (g_status.load() == 5 ? std::chrono::milliseconds(500) : std::chrono::milliseconds(2000))) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
-            looked = now;
-            if (!find(remote)) continue;
-            g_status = 1; g_via = remote.bluetooth ? 2 : 1;
-            const bool ok = setUp(remote);
-            std::fprintf(stderr, "[wiimote] Wii Remote connected (%s)%s\n", remote.bluetooth ? "Bluetooth" : "USB, a DolphinBar", ok ? ", camera on" : " (some set-up commands were refused)"); std::fflush(stderr);
-            heard = Clock::now();
-        }
         uint8_t r[64] = {};
         const int n = receive(remote, r, sizeof(r), 100);
         const auto now = Clock::now();
-        if (n < 0 || now - heard > std::chrono::milliseconds(1500)) {
-            std::fprintf(stderr, "[wiimote] Wii Remote gone\n"); std::fflush(stderr);
-            close(remote);
-            continue;
-        }
+        if (n < 0 || now - heard > std::chrono::milliseconds(1500)) break;
         if (n == 0) continue;
         heard = now;
         if (r[0] == 0x20) { requestReports(remote); continue; }  // a status report stops the others
         if (r[0] != 0x33 || n < 18) continue;
+        if (number < 0) {                                        // a remote: the lowest number free, and its LED
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                for (int i = 0; i < kTc3Remotes && number < 0; ++i) if (!g_slots[i].have) { number = i; g_slots[i].have = true; g_slots[i].via = remote.bluetooth ? 2 : 1; g_slots[i].state = Tc3Wiimote{}; }
+            }
+            if (number < 0) continue;                            // two remotes already: this one waits
+            const uint8_t led[2] = {0x11, static_cast<uint8_t>(0x10 << number)};
+            send(remote, led, sizeof(led));
+            std::fprintf(stderr, "[wiimote] Wii Remote %d connected (%s)%s\n", number + 1, remote.bluetooth ? "Bluetooth" : "USB, a DolphinBar", ok ? ", camera on" : " (some set-up commands were refused)"); std::fflush(stderr);
+        }
         Tc3Wiimote state;
         state.buttons = static_cast<uint16_t>((r[1] & 0x1F) | ((r[2] & 0x9F) << 8));
         Dot dots[4]; int count = 0;
@@ -337,35 +338,106 @@ void reader() {
             dots[count++] = Dot{static_cast<double>(b[0] | ((b[2] >> 4) & 3) << 8), static_cast<double>(b[1] | ((b[2] >> 6) & 3) << 8), b[2] & 15};
         }
         double u = 0.5, v = 0.5;
-        if (pointer(dots, count, u, v)) {
+        if (pointer(aiming, dots, count, u, v)) {
             if (!pointed) { su = u; sv = v; }                    // eased a little: the camera's dots jitter by a pixel or two
             else { su += (u - su) * 0.5; sv += (v - sv) * 0.5; }
             pointed = true; pointedAt = now;
         } else if (now - pointedAt > std::chrono::milliseconds(120)) pointed = false;   // a dropped report or two is not "off the screen"
         state.pointing = pointed; state.p = su; state.q = sv;    // su, sv: the raw pointer, eased
-        place(su, sv, state.u, state.v);
-        { std::lock_guard<std::mutex> lock(g_mutex); g_have = true; g_remote = state; }
+        place(number, su, sv, state.u, state.v);
+        { std::lock_guard<std::mutex> lock(g_mutex); g_slots[number].state = state; }
         if (log && now - logged >= std::chrono::milliseconds(200)) {
             logged = now;
-            std::fprintf(stderr, "[wiimote] buttons %04x dots %d", state.buttons, count);
+            std::fprintf(stderr, "[wiimote] %d: buttons %04x dots %d", number + 1, state.buttons, count);
             for (int i = 0; i < count; ++i) std::fprintf(stderr, " (%.0f,%.0f,%d)", dots[i].x, dots[i].y, dots[i].size);
             std::fprintf(stderr, " pointer %s %.3f %.3f raw %.4f %.4f\n", pointed ? "on" : "off", state.u, state.v, su, sv);
+        }
+    }
+    if (number >= 0) { std::fprintf(stderr, "[wiimote] Wii Remote %d gone\n", number + 1); std::fflush(stderr); }
+    close(remote);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (number >= 0) g_slots[number] = Slot{};
+    g_reading.erase(std::remove(g_reading.begin(), g_reading.end(), path), g_reading.end());
+}
+
+// TC3_WIIMOTE_TEST=1: two made-up remotes, no devices. Remote 1 is there from 2 s to 22 s, points a little left of
+// the middle and sways; remote 2 is there from 4 s, its raw pointer at the camera's centre (0, 0), presses + from
+// 10.0 to 10.4 s (a join) and B in odd seconds from 12 s.
+void testRemotes() {
+    std::fprintf(stderr, "[wiimote] test: two made-up remotes\n"); std::fflush(stderr);
+    const auto first = Clock::now();
+    bool said[2] = {false, false};
+    for (;;) {
+        const double t = std::chrono::duration<double>(Clock::now() - first).count();
+        const bool there[2] = {t >= 2.0 && t < 22.0, t >= 4.0};
+        for (int i = 0; i < 2; ++i) {
+            if (there[i] != said[i]) { said[i] = there[i]; std::fprintf(stderr, "[wiimote] Wii Remote %d %s (made up)\n", i + 1, there[i] ? "connected" : "gone"); std::fflush(stderr); }
+            Tc3Wiimote state;
+            state.pointing = true;
+            state.p = i == 0 ? -0.05 + 0.02 * std::sin(t * 3.0) : 0.0; state.q = 0.0;
+            if (i == 1) state.buttons = static_cast<uint16_t>(((t >= 10.0 && t < 10.4) ? kWiiPlus : 0) | ((t >= 12.0 && (static_cast<int>(t) & 1)) ? kWiiB : 0));
+            place(i, state.p, state.q, state.u, state.v);
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_slots[i].have = there[i]; g_slots[i].via = 1; g_slots[i].state = there[i] ? state : Tc3Wiimote{};
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    }
+}
+
+// Looks for remotes every 2 s (every half second while Windows connects one), and runs the Bluetooth search when
+// the menu asks for it.
+void finder() {
+    auto looked = Clock::time_point{}, noticeUntil = Clock::time_point{};
+    for (;;) {
+        if (g_pairAsked.exchange(false)) {                       // the menu's CONNECT WII REMOTE
+            g_pairing = 2;
+            const int handed = pair();
+            g_pairing = handed < 0 ? 4 : handed == 0 ? 3 : 5;
+            noticeUntil = Clock::now() + std::chrono::seconds(handed > 0 ? 15 : 6);
+            looked = Clock::time_point{};
+        }
+        const auto now = Clock::now();
+        if (g_pairing.load() >= 3 && now > noticeUntil) g_pairing = 0;
+        if (now - looked < (g_pairing.load() == 5 ? std::chrono::milliseconds(500) : std::chrono::milliseconds(2000))) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
+        looked = now;
+        for (Candidate& c : candidates()) {
+            if (!answers(c.device)) { close(c.device); continue; }
+            { std::lock_guard<std::mutex> lock(g_mutex); g_reading.push_back(c.path); }
+            if (g_pairing.load() == 5) g_pairing = 0;            // the one being connected is here
+            std::thread(reader, c.path, c.device).detach();
         }
     }
 }
 void start() {
     if (const char* v = std::getenv("TC3_WIIMOTE"); v && v[0] == '0') return;
-    std::thread(reader).detach();
+    if (const char* v = std::getenv("TC3_WIIMOTE_TEST"); v && v[0] == '1') { std::thread(testRemotes).detach(); return; }
+    std::thread(finder).detach();
 }
 }
 
 void tc3WiimotePair() { std::call_once(g_started, start); g_pairAsked = true; }
-int tc3WiimoteStatus() { return g_status.load(std::memory_order_relaxed); }
-int tc3WiimoteVia() { return g_via.load(std::memory_order_relaxed); }
-
-bool tc3WiimoteRead(Tc3Wiimote& remote) {
+int tc3WiimoteCount() {
     std::call_once(g_started, start);
     std::lock_guard<std::mutex> lock(g_mutex);
-    remote = g_remote;
-    return g_have;
+    int n = 0;
+    for (const Slot& slot : g_slots) n += slot.have ? 1 : 0;
+    return n;
+}
+int tc3WiimoteStatus() {
+    const int pairing = g_pairing.load(std::memory_order_relaxed);
+    if (pairing == 2 || pairing == 5) return pairing;
+    return tc3WiimoteCount() > 0 ? 1 : pairing;
+}
+int tc3WiimoteVia() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const Slot& slot : g_slots) if (slot.have) return slot.via;
+    return 0;
+}
+
+bool tc3WiimoteRead(Tc3Wiimote& remote, int which) {
+    std::call_once(g_started, start);
+    if (which < 0 || which >= kTc3Remotes) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    remote = g_slots[which].state;
+    return g_slots[which].have;
 }

@@ -21,8 +21,14 @@ void runStop(Run* run);                                         // ends it now, 
 void runFree(Run* run);
 
 bool chooseDiscImage(std::string& path);                        // the Windows file chooser; false if cancelled
-bool chooseFolder(std::string& path);                           // the Windows folder chooser; false if cancelled
+bool chooseSaveFile(std::string& path);                         // the same for a save (.max, .psu)
+bool chooseFolder(std::string& path);                          // the Windows folder chooser; false if cancelled
 void openFolder(const std::string& path);
+// Writes <name>.lnk on the player's desktop (one of that name is replaced); false and `why` when it could not.
+bool desktopShortcut(const std::string& name, const std::string& exe, const std::string& arguments, const std::string& startDir,
+                     const std::string& icon, std::string& why);
+// VR software that answers OpenXR is set up on this PC (the registry names an active runtime).
+bool openxrRuntimeInstalled();
 void screenSize(int& width, int& height);                       // the main screen, in pixels
 // Hands the window to Windows to move, as if its title bar were held: returns when the mouse button is let go.
 void moveWindowWithMouse(void* window);

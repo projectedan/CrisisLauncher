@@ -1,0 +1,242 @@
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+@@ -35,6 +35,12 @@
+ #include <mutex>
+ #include <sstream>
+ 
++// TC3 VR shared frame (see RrvShareFrame below): asked for, and the device has the extension that imports the memory
++static bool s_rrv_share_wanted = false, s_rrv_share_extension = false;
++static unsigned s_rrv_share_devices = 0;	// how many devices have been made: the shared image belongs to one of them
++// where in the window the picture was last drawn (PresentRect): left, top, right, bottom in pixels; only that part is shared
++static float s_rrv_share_rect[4] = {};
++
+ // Tweakables
+ enum : u32
+ {
+@@ -455,6 +461,14 @@
+ 
+ 	m_optional_extensions.vk_ext_fragment_shader_interlock = SupportsExtension(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, false);
+ 
++	// TC3 VR shared frame (see RrvShareFrame): the extension that imports a Direct3D texture's memory, only when asked for
++	if (const char* share = std::getenv("RRV_PCSX2_GS_SHARE_FRAME"); share && share[0])
++	{
++		s_rrv_share_wanted = true;
++		++s_rrv_share_devices;
++		s_rrv_share_extension = SupportsExtension(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, false);
++	}
++
+ 	// TC3 present feedback (see RrvPresentFeedback): only when asked for, and only when the device has both features,
+ 	// asked before the extensions are put on the list (a device made with a feature it lacks is not made at all).
+ 	m_optional_extensions.vk_khr_present_wait = false;
+@@ -1257,6 +1271,162 @@
+ 	m_completed_fence_counter = now_completed_counter;
+ }
+ 
++// TC3 VR (tc3-pcsx2-share-frame.patch): the frame as shown (the picture, then the overlay), copied each present into a
++// picture another graphics system in this process reads: a Direct3D 11 texture shared by NT handle, imported here as
++// a Vulkan image. RRV_PCSX2_GS_SHARE_FRAME=<handle, hex>:<width>:<height>, set before the device is made. The
++// copy is a blit of the whole swap chain image, so the window's size need not be the picture's. Nothing guards the
++// reader against a copy in progress yet (no keyed mutex).
++bool g_rrv_share_swapchain_src = false;		// the swap chain's images may be read from (VKSwapChain.cpp)
++namespace
++{
++	struct RrvShare
++	{
++		bool tried = false;
++		unsigned made_for = 0;					// the device (its number, s_rrv_share_devices) the image below belongs to
++		VkImage image = VK_NULL_HANDLE;
++		VkDeviceMemory memory = VK_NULL_HANDLE;
++		u32 width = 0, height = 0;
++		u64 frames = 0;
++	};
++	RrvShare s_rrv_share;
++
++	void RrvShareSetUp(VkDevice device, VkPhysicalDevice physical_device)
++	{
++		RrvShare& sh = s_rrv_share;
++		sh.tried = true;
++		unsigned long long handle_value = 0;
++		unsigned width = 0, height = 0;
++		const char* text = std::getenv("RRV_PCSX2_GS_SHARE_FRAME");
++		if (!text || std::sscanf(text, "%llx:%u:%u", &handle_value, &width, &height) != 3 || !handle_value || !width || !height)
++		{
++			std::fprintf(stderr, "[pcsx2-gs-bridge] shared frame: RRV_PCSX2_GS_SHARE_FRAME is not <handle>:<width>:<height>\n");
++			return;
++		}
++		const auto fail = [&](const char* what, VkResult res) {
++			std::fprintf(stderr, "[pcsx2-gs-bridge] shared frame: %s failed (%d): off\n", what, static_cast<int>(res));
++			std::fflush(stderr);
++			if (sh.image != VK_NULL_HANDLE)
++				vkDestroyImage(device, sh.image, nullptr);
++			if (sh.memory != VK_NULL_HANDLE)
++				vkFreeMemory(device, sh.memory, nullptr);
++			sh.image = VK_NULL_HANDLE;
++			sh.memory = VK_NULL_HANDLE;
++		};
++		if (!s_rrv_share_extension || !g_rrv_share_swapchain_src)
++		{
++			std::fprintf(stderr, "[pcsx2-gs-bridge] shared frame: not available (external memory %d, swap chain readable %d)\n",
++				static_cast<int>(s_rrv_share_extension), static_cast<int>(g_rrv_share_swapchain_src));
++			std::fflush(stderr);
++			return;
++		}
++		const HANDLE handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle_value));
++		const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
++		const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++										VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++		const VkExternalMemoryImageCreateInfo external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr, static_cast<VkExternalMemoryHandleTypeFlags>(type)};
++		VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &external};
++		ici.imageType = VK_IMAGE_TYPE_2D;
++		ici.format = VK_FORMAT_R8G8B8A8_UNORM;
++		ici.extent = {width, height, 1};
++		ici.mipLevels = 1;
++		ici.arrayLayers = 1;
++		ici.samples = VK_SAMPLE_COUNT_1_BIT;
++		ici.tiling = VK_IMAGE_TILING_OPTIMAL;
++		ici.usage = usage;
++		ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++		ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++		VkResult res = vkCreateImage(device, &ici, nullptr, &sh.image);
++		if (res != VK_SUCCESS)
++			return fail("vkCreateImage", res);
++		VkMemoryRequirements req = {};
++		vkGetImageMemoryRequirements(device, sh.image, &req);
++		u32 type_bits = req.memoryTypeBits;
++		// (an extension's function PCSX2's table does not carry: asked for by name)
++		using GetProps = VkResult(VKAPI_PTR*)(VkDevice, VkExternalMemoryHandleTypeFlagBits, HANDLE, VkMemoryWin32HandlePropertiesKHR*);
++		if (const auto get = reinterpret_cast<GetProps>(vkGetDeviceProcAddr(device, "vkGetMemoryWin32HandlePropertiesKHR")))
++		{
++			VkMemoryWin32HandlePropertiesKHR props = {VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
++			if (get(device, type, handle, &props) == VK_SUCCESS && (props.memoryTypeBits & type_bits))
++				type_bits &= props.memoryTypeBits;
++		}
++		u32 type_index = 0;
++		while (type_index < 32 && !(type_bits & (1u << type_index)))
++			++type_index;
++		const VkMemoryDedicatedAllocateInfo dedicated = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, sh.image, VK_NULL_HANDLE};
++		const VkImportMemoryWin32HandleInfoKHR import = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR, &dedicated, type, handle, nullptr};
++		const VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import, req.size, type_index};
++		res = vkAllocateMemory(device, &mai, nullptr, &sh.memory);
++		if (res != VK_SUCCESS)
++			return fail("vkAllocateMemory (import)", res);
++		res = vkBindImageMemory(device, sh.image, sh.memory, 0);
++		if (res != VK_SUCCESS)
++			return fail("vkBindImageMemory", res);
++		sh.width = width;
++		sh.height = height;
++		std::fprintf(stderr, "[pcsx2-gs-bridge] shared frame: on, %u x %u (memory type %u)\n", width, height, type_index);
++		std::fflush(stderr);
++	}
++
++	// Called between the end of the present render pass and the swap chain image's move to its present layout.
++	void RrvShareFrame(VkDevice device, VkPhysicalDevice physical_device, VkCommandBuffer cmdbuffer, GSTextureVK* shown, u32 shown_width, u32 shown_height)
++	{
++		RrvShare& sh = s_rrv_share;
++		if (!s_rrv_share_wanted)
++			return;
++		// The renderer is made anew when the scale or the picture's shape changes (the port destroys and creates the
++		// bridge): what was imported belonged to the device that is gone, so it is imported again on this one (the
++		// user, 2026-12-05: the headset's picture froze on a change from 4:3 to 16:9). Told by a count, not by the
++		// device's handle: a new device can get the old one's address.
++		if (sh.made_for != s_rrv_share_devices)
++		{
++			sh = RrvShare{};
++			sh.made_for = s_rrv_share_devices;
++		}
++		if (!sh.tried)
++			RrvShareSetUp(device, physical_device);
++		if (sh.image == VK_NULL_HANDLE || !shown_width || !shown_height)
++			return;
++		shown->TransitionToLayout(cmdbuffer, GSTextureVK::Layout::TransferSrc);
++		VkImageMemoryBarrier barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++		barrier.srcAccessMask = 0;
++		barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++		barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;			// all of it is written: what it held does not matter
++		barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++		barrier.image = sh.image;
++		barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++		vkCmdPipelineBarrier(cmdbuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
++		VkImageBlit blit = {};
++		blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++		blit.srcOffsets[1] = {static_cast<s32>(shown_width), static_cast<s32>(shown_height), 1};
++		// only the picture, not the bars beside it in a window of another shape
++		const s32 left = std::clamp(static_cast<s32>(std::lround(s_rrv_share_rect[0])), 0, static_cast<s32>(shown_width));
++		const s32 top = std::clamp(static_cast<s32>(std::lround(s_rrv_share_rect[1])), 0, static_cast<s32>(shown_height));
++		const s32 right = std::clamp(static_cast<s32>(std::lround(s_rrv_share_rect[2])), 0, static_cast<s32>(shown_width));
++		const s32 bottom = std::clamp(static_cast<s32>(std::lround(s_rrv_share_rect[3])), 0, static_cast<s32>(shown_height));
++		if (right - left >= 16 && bottom - top >= 16)
++		{
++			blit.srcOffsets[0] = {left, top, 0};
++			blit.srcOffsets[1] = {right, bottom, 1};
++		}
++		blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++		blit.dstOffsets[1] = {static_cast<s32>(sh.width), static_cast<s32>(sh.height), 1};
++		vkCmdBlitImage(cmdbuffer, shown->GetImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sh.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
++		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++		barrier.dstAccessMask = 0;
++		barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++		barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++		vkCmdPipelineBarrier(cmdbuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
++		if (++sh.frames == 1 || sh.frames % 3600 == 0)
++		{
++			std::fprintf(stderr, "[pcsx2-gs-bridge] shared frame: %llu copied (%u x %u from %u x %u)\n",
++				static_cast<unsigned long long>(sh.frames), sh.width, sh.height, shown_width, shown_height);
++			std::fflush(stderr);
++		}
++	}
++} // namespace
++
+ // RRV GS bridge (Linux/Vulkan): set by SubmitCommandBuffer when the
+ // presentation engine accepted the swap-chain image; read by EndPresent.
+ // Only the GS thread submits, so no synchronisation is needed.
+@@ -2738,6 +2908,7 @@
+ 	VkCommandBuffer cmdbuffer = GetCurrentCommandBuffer();
+ 	vkCmdEndRenderPass(cmdbuffer);
+ 	m_is_presenting = false;
++	RrvShareFrame(m_device, m_physical_device, cmdbuffer, m_swap_chain->GetCurrentTexture(), m_swap_chain->GetWidth(), m_swap_chain->GetHeight());
+ 	m_swap_chain->GetCurrentTexture()->TransitionToLayout(cmdbuffer, GSTextureVK::Layout::PresentSrc);
+ 	g_perfmon.Put(GSPerfMon::RenderPasses, 1);
+ 
+@@ -3288,6 +3459,13 @@
+ 	cb.SetTarget(dRect, dTex ? dTex->GetSize() : GSVector2i(GetWindowWidth(), GetWindowHeight()));
+ 	cb.SetTime(shaderTime);
+ 	SetUtilityPushConstants(&cb, sizeof(cb));
++	if (!dTex && s_rrv_share_wanted)	// TC3 VR shared frame: the picture's place in the window
++	{
++		s_rrv_share_rect[0] = dRect.x;
++		s_rrv_share_rect[1] = dRect.y;
++		s_rrv_share_rect[2] = dRect.z;
++		s_rrv_share_rect[3] = dRect.w;
++	}
+ 
+ 	DoStretchRect(static_cast<GSTextureVK*>(sTex), sRect, static_cast<GSTextureVK*>(dTex), dRect,
+ 		m_present[static_cast<int>(shader)], filter, true);
+--- a/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/VKSwapChain.cpp
+@@ -12,6 +12,9 @@
+ #include "common/Console.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
++
++extern bool g_rrv_share_swapchain_src;	// GSDeviceVK.cpp: the swap chain's images may be read from
+ #include <array>
+ #include <cmath>
+ #include <cstdlib>
+@@ -373,6 +376,14 @@
+ 		return false;
+ 	}
+ 
++	// TC3 VR shared frame (GSDeviceVK.cpp, RrvShareFrame): the frame shown is also copied out of the swap chain's image
++	g_rrv_share_swapchain_src = false;
++	if (const char* share = std::getenv("RRV_PCSX2_GS_SHARE_FRAME"); share && share[0] && (surface_capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
++	{
++		image_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++		g_rrv_share_swapchain_src = true;
++	}
++
+ 	// TC3 present feedback: nothing may still be waiting on the swap chain that is about to be retired or destroyed.
+ 	GSRrvPresentFeedbackFlush();
+ 

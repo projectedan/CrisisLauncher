@@ -90,3 +90,11 @@ setting-off shortcut drew only the first draw's channel full-screen and skipped 
 `EmulateChannelShuffle`, such tiles are shuffled draw by draw as with the setting on (`rrv_inside_rt_off`). Corrections 3 to 5 are the ones that act with the setting off; 1 and 2 only with it on.
 The patch also carries `RRV_PCSX2_GS_COPYLOG=1` (GSState.cpp: a field over a number of texture copies or render
 passes is logged draw by draw); nothing sets it.
+
+**Shared frame for VR (2026-12-03 to 05, applied in the DLL in use):** `tc3-pcsx2-share-frame.patch` (paths `a/pcsx2/...`;
+`git apply` in the patched PCSX2 tree, then `tools/rebuild_pcsx2_bridge.bat`). With
+`RRV_PCSX2_GS_SHARE_FRAME=<handle, hex>:<width>:<height>` set before the renderer is made, `GSDeviceVK::EndPresent`
+copies the picture's rectangle of every frame shown (after the overlay) into a Direct3D 11 texture shared by NT
+handle, imported as a Vulkan image (`VK_KHR_external_memory_win32`; the swap chain gets `TRANSFER_SRC`). The image is
+imported again for each device made (the port destroys and creates the bridge on a scale or shape change). No keyed
+mutex yet. Without the variable nothing changes. Our side is `src/game/tc3_vr.cpp`.

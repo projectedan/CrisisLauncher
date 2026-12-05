@@ -4,6 +4,8 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <shlobj.h>
+#include <shlguid.h>
 #include "proc.h"
 #include <algorithm>
 #include <atomic>
@@ -163,6 +165,18 @@ bool chooseDiscImage(std::string& path) {
     path = narrow(file);
     return true;
 }
+bool chooseSaveFile(std::string& path) {
+    wchar_t file[1024] = L"";
+    OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = GetActiveWindow();
+    ofn.lpstrFilter = L"PlayStation 2 saves (*.max, *.psu)\0*.max;*.psu\0All files\0*.*\0";
+    ofn.lpstrFile = file; ofn.nMaxFile = 1024;
+    ofn.lpstrTitle = L"Choose a save to import";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&ofn)) return false;
+    path = narrow(file);
+    return true;
+}
 void moveWindowWithMouse(void* window) {
     const HWND h = static_cast<HWND>(window);
     ReleaseCapture();
@@ -192,6 +206,40 @@ bool chooseFolder(std::string& path) {
     }
     if (SUCCEEDED(com)) CoUninitialize();
     return chosen;
+}
+// A Windows shortcut (.lnk) on the player's desktop. LAUNCHER_DESKTOP_DIR=<folder> (test): that folder instead.
+bool desktopShortcut(const std::string& name, const std::string& exe, const std::string& arguments, const std::string& startDir,
+                     const std::string& icon, std::string& why) {
+    std::wstring folder;
+    wchar_t test[1024];
+    if (const DWORD n = GetEnvironmentVariableW(L"LAUNCHER_DESKTOP_DIR", test, 1024); n > 0 && n < 1024) folder = test;
+    else {
+        PWSTR desktop = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop))) folder = desktop;
+        CoTaskMemFree(desktop);
+    }
+    if (folder.empty()) { why = "WINDOWS DID NOT SAY WHERE YOUR DESKTOP IS"; return false; }
+    bool made = false;
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IShellLinkW* link = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) {
+        link->SetPath(wide(exe).c_str()); link->SetArguments(wide(arguments).c_str());
+        link->SetWorkingDirectory(wide(startDir).c_str()); link->SetIconLocation(wide(icon).c_str(), 0);
+        link->SetDescription(wide(name).c_str());
+        IPersistFile* file = nullptr;
+        if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&file)))) {
+            made = SUCCEEDED(file->Save((folder + L"\\" + wide(name) + L".lnk").c_str(), TRUE));
+            file->Release();
+        }
+        link->Release();
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    if (!made) why = "THE SHORTCUT COULD NOT BE WRITTEN TO YOUR DESKTOP";
+    return made;
+}
+bool openxrRuntimeInstalled() {
+    wchar_t value[1024]; DWORD size = sizeof(value);
+    return RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\OpenXR\\1", L"ActiveRuntime", RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS && value[0] != 0;
 }
 void screenSize(int& width, int& height) { width = GetSystemMetrics(SM_CXSCREEN); height = GetSystemMetrics(SM_CYSCREEN); }
 void openFolder(const std::string& path) { ShellExecuteW(nullptr, L"open", wide(path).c_str(), nullptr, nullptr, SW_SHOWNORMAL); }

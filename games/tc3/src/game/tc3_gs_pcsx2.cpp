@@ -32,6 +32,7 @@
 
 #include "tc3_settings.h"
 #include "tc3_recorder.h"
+#include "tc3_vr.h"
 bool tc3CrosshairPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>& out); // tc3_crosshair.cpp
 bool tc3BloomPacket(uint64_t dispfb, uint64_t display, uint32_t otherFbp, std::vector<uint8_t>& out); // tc3_effects.cpp
 bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>& out); // tc3_quick_menu.cpp
@@ -525,6 +526,8 @@ void workerMain() {
     g_syncNow = g_syncWanted = tc3Settings().vsync.load() != 0;
     setSyncEnvironment(g_syncNow.load() != 0);
     SetEnvironmentVariableA("RRV_PCSX2_GS_ASPECT", g_stretchNow ? "stretch" : "auto"); _putenv_s("RRV_PCSX2_GS_ASPECT", g_stretchNow ? "stretch" : "auto");
+    // VR (tc3_vr.cpp): the frame shown also goes into a picture the headset's side reads
+    if (const char* r = std::getenv("TC3_GS_PCSX2_RENDERER"); r && !std::strcmp(r, "vulkan")) tc3VrBeforeRenderer(window, client.right - client.left, client.bottom - client.top);
     RrvPcsx2GsBridgeConfig config{};
     config.struct_size = sizeof(config);
     // TC3_GS_PCSX2_MODE=full: each field is drawn as a whole progressive frame at a higher internal scale (the
@@ -781,6 +784,7 @@ void workerMain() {
                     }
                 }
                 ok = api.vsync(bridge, v.regs, v.tick, static_cast<uint32_t>(v.parity), error, sizeof(error)) != 0;
+                tc3VrFrameShown();                               // VR: when this picture went out (SMOOTH MOTION mixes by it)
                 if (g_testPresentBlock == 2) {   // the planted frame limiter
                     // (not for its first 8 s: the fields that pile up while the game starts would leave the renderer a
                     // whole field behind for good, a state the BC250's reports do not show)

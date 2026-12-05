@@ -8,10 +8,13 @@
 #     are only reachable through it;
 #   - a Proton prefix of its own beside the launcher (proton-prefix), so nothing else's settings are touched;
 #   - says, before starting, whether this user may open those devices, and the one command that allows it if not.
-# It downloads nothing. Its messages also go to crisis-launcher.log beside it.
+# It downloads nothing itself (the launcher's CHECK FOR UPDATES does, when the player presses it; see the end of
+# this file for how an update is put in). Its messages also go to crisis-launcher.log beside it.
 #   PROTON=<folder holding the file "proton">   to use another Proton instead of the one carried
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-exec > >(tee "$HERE/crisis-launcher.log") 2>&1
+# (started again after an update: added to the log, whose first part the earlier run's logger may still be writing)
+exec > >(tee ${CRISIS_LAUNCHER_UPDATED:+-a} "$HERE/crisis-launcher.log") 2>&1
+unset CRISIS_LAUNCHER_UPDATED
 PROTON="${PROTON:-$HERE/proton}"
 if [ ! -f "$PROTON/proton" ]; then
   echo "The folder \"proton\" is missing beside this file ($HERE). Unpack the whole archive again,"
@@ -184,4 +187,41 @@ if [ -n "$REPORT" ]; then
   tar -C "$HERE" -czf "$REPORT.tar.gz" "$(basename "$REPORT")" && rm -rf "$REPORT"
   echo "report: $REPORT.tar.gz"
 fi
+
+# ---- an update the launcher downloaded (CHECK FOR UPDATES, 2026-12-05) ------------------------------------------
+# The launcher has checked the download against the checksum GitHub publishes and left update/pending.txt naming it,
+# then closed. It is unpacked here rather than inside Proton, so the files keep Linux's "may be run" marks; then the
+# launcher starts again. Kept: everything the archive does not carry (installed games, saves, settings, the Proton
+# prefix), and the env lines a player added to a game's config/launch.txt (carried into the new one when it has no
+# line of that name). All of it is one { } block: bash reads the whole block before running it, so replacing this
+# very file inside it cannot change what runs; the block ends by starting the new start file.
+if [ -f "$HERE/update/pending.txt" ]; then {
+  asset="$(head -n 1 "$HERE/update/pending.txt" | tr -d '\r\n')"
+  case "$asset" in ""|*[!A-Za-z0-9._-]*) asset="" ;; esac
+  stage="$HERE/update/staged"
+  if [ -n "$asset" ] && [ -f "$HERE/update/$asset" ]; then
+    echo "installing the update: $asset"
+    rm -rf "$stage"; mkdir -p "$stage"
+    if tar -xzf "$HERE/update/$asset" -C "$stage" && [ -f "$stage/CrisisLauncher/CrisisLauncher.exe" ] && [ -f "$stage/CrisisLauncher/crisis-launcher.sh" ]; then
+      for new in "$stage"/CrisisLauncher/games/*/config/launch.txt; do
+        [ -f "$new" ] || continue
+        id="$(basename "$(dirname "$(dirname "$new")")")"
+        old="$HERE/games/$id/config/launch.txt"
+        [ -f "$old" ] || continue
+        grep -E '^env [A-Za-z0-9_]+=' "$old" | tr -d '\r' | while IFS= read -r line; do
+          name="${line#env }"; name="${name%%=*}"
+          grep -q "^env $name=" "$new" || { printf '%s\r\n' "$line" >> "$new"; echo "kept in $id's launch.txt: $line"; }
+        done
+      done
+      if cp -a --remove-destination "$stage/CrisisLauncher/." "$HERE/"; then echo "update installed"; else echo "the update was only partly copied: unpack the archive again by hand"; fi
+    else
+      echo "the update could not be unpacked: nothing was changed"
+    fi
+  else
+    echo "update/pending.txt names no download that is here: nothing was changed"
+  fi
+  rm -rf "$HERE/update"
+  export CRISIS_LAUNCHER_UPDATED=1
+  exec "$HERE/crisis-launcher.sh" "$@"
+}; fi
 exit $code

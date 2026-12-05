@@ -19,8 +19,11 @@
 //   --quit-after <what>       install: quit when no install is running any more; play: quit when the game has ended
 //   --full <n>                switch to full screen and back <n> times, 40 frames apart (1: stays full screen)
 //   --run <id>                (not a test: what a Steam shortcut uses) start that game with no launcher window
+//   --run-vr <id>             the same, in a headset (PLAY IN VR)
 //   --steam-add <id|launcher> add that shortcut to Steam with no window (LAUNCHER_STEAM_DIR: another folder)
-//   --offer <file>            hand the launcher a disc image, as a drop would
+//   --desktop-add <id>        write that game's desktop shortcut with no window (LAUNCHER_DESKTOP_DIR: another folder)
+//   --offer <file>            hand the launcher a disc image or a save, as a drop would
+//   --answer <yes|no>         answer the panel's question (REPLACE YOUR SAVE?) a few frames in
 //   --scan <folder>           look through a folder for the games' images, as SCAN A FOLDER would
 //   --shot <file.png>         save a picture of the launcher's own drawing (no other program's overlay) and quit ...
 //   --shot-after <seconds>    ... this long after the start (default: after a few frames)
@@ -29,7 +32,10 @@
 #include "pad.h"
 #include "disc.h"
 #include "steam.h"
+#include "save.h"
+#include "update.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -66,12 +72,15 @@ struct Game {
     fs::path folder; State state = State::New; int percent = 0; std::string disc;
     bool kit = false;                      // the game's kit is there (the folder holds the installer)
     bool shadersBuilt = false;             // the renderer's cache exists: the game has been started once
+    bool vr = false;                       // PLAY IN VR is offered (vrOffered)
     bool outdated = false;                 // installed for an older program: to be built from the disc again (readState)
     Run* install = nullptr; Run* play = nullptr; Run* prepare = nullptr;   // the build, the game, the shader step
     int shadersDone = 0, shadersTotal = 0;
     int step = 0; std::string stepText;    // the installer's step now
     std::string message;                   // why the last install or start failed
     std::string note;                      // something done, to tell the player (Add to Steam)
+    std::chrono::steady_clock::time_point playStarted;   // when PLAY last started it (pollPlay)
+    std::string playLog;                   // where that start's log is, for the message
     std::ofstream log;
 };
 // The numbers of source files are each port's generated code (2026-11-26); the pipeline counts are read from the
@@ -161,7 +170,12 @@ void sight(float cx, float cy, float r, float reach, float east, float y0, float
     if (dot.a) DrawCircleV(at, r * 0.18f * g_scale, dot);   // a little smaller than the icon's 0.25 r (the user, 2026-11-30)
     EndScissorMode();
 }
+bool g_mouseOff = false;
+// CHECK FOR UPDATES' box in the banner (x, y, w, h; x and w set as it is drawn): the window is not moved from there
+float g_updateBox[4] = {0.0f, 121.0f, 0.0f, 25.0f};
+constexpr float kVersionY = 125.0f;       // while the panel is up, what lies under it does not see the mouse (draw())
 bool mouseIn(float x, float y, float w, float h) {
+    if (g_mouseOff) return false;
     const Vector2 m = GetMousePosition();
     const float mx = (m.x - g_ox) / g_scale, my = (m.y - g_oy) / g_scale;
     return mx >= x && mx < x + w && my >= y && my < y + h;
@@ -196,8 +210,20 @@ fs::path pythonFor(const Game& g) {
     const fs::path own = g.folder / "python" / "python.exe";
     return fs::exists(own, ec) ? own : fs::u8path(g_base) / "shared" / "python" / "python.exe";
 }
+// PLAY IN VR is offered when the game's kit has the VR mode (told by the gun it draws in the hand), the launcher has
+// OpenXR's loader to give it (shared\openxr), and this PC has VR software that answers OpenXR. Not under the Linux
+// start file. LAUNCHER_TEST_VR=1 (test): offered whatever is there.
+bool vrOffered(const Game& g) {
+    if (const char* test = std::getenv("LAUNCHER_TEST_VR"); test && test[0] == '1') return true;
+    const char* linuxStart = std::getenv("LAUNCHER_LINUX_START");
+    if (linuxStart && *linuxStart) return false;
+    std::error_code ec;
+    return fs::exists(g.folder / "third_party" / "quickmenu_assets" / "vr" / "gun_arcade.mesh", ec) &&
+           fs::exists(fs::u8path(g_base) / "shared" / "openxr" / "openxr_loader.dll", ec) && openxrRuntimeInstalled();
+}
 void readState(Game& g) {
     std::error_code ec;
+    g.vr = vrOffered(g);
     g.pipelines = pipelineCount(g.folder / "config" / "pcsx2_pipelines.bin");
     g.kit = fs::exists(g.folder / "tools" / "install_from_disc.py", ec) && fs::exists(pythonFor(g), ec);
     g.shadersBuilt = fs::exists(g.folder / "cache" / "pcsx2", ec);
@@ -375,22 +401,35 @@ void firstStart(Game& g, RunOptions& o) {
         out << "window_mode = 1\nresolution = 1\n";
     }
 }
-void startPlay(Game& g) {
+// `vr`: in a headset (the game's own VR mode: its picture on a virtual screen, a VR controller as the gun). The game
+// loads OpenXR's loader from the folder named to it, and plays in its window as usual when no headset answers.
+void startPlay(Game& g, bool vr = false) {
     if (g.play || g.prepare || g.state != State::Ready) return;
     RunOptions o;
     if (!recipe(g, o)) return;
     firstStart(g, o);
+    if (vr) {
+        std::string here = g_base; while (!here.empty() && (here.back() == '\\' || here.back() == '/')) here.pop_back();
+        o.env.emplace_back("TC3_VR", "1"); o.env.emplace_back("TC3_OPENXR_DIR", here + "\\shared\\openxr");
+    }
     o.outFile = u8(g.folder / "logs" / "play.out.log"); o.errFile = u8(g.folder / "logs" / "play.err.log");
     // a recording keeps this start's own logs with its traces
     if (!g_sessionDir.empty()) { o.outFile = g_sessionDir + "\\game.out.log"; o.errFile = g_sessionDir + "\\game.err.log"; }
     g.message.clear();
     g.play = runStart(o, g.message);
+    g.playStarted = std::chrono::steady_clock::now();
+    g.playLog = g_sessionDir.empty() ? "LOGS\\PLAY.ERR.LOG" : "LOGS\\SESSION";
 }
+// A game that ends within a few seconds of PLAY did not start for the player (GitHub issue 9: "a window pops up,
+// closes, nothing happens", and the launcher said nothing): say so, and where its log is. Ten seconds: a start takes
+// longer than that to reach anything a player would quit from.
 void pollPlay(Game& g) {
     int code = 0;
     if (!g.play || !runEnded(g.play, code)) return;
     runFree(g.play); g.play = nullptr;
     readState(g);
+    const double ran = std::chrono::duration<double>(std::chrono::steady_clock::now() - g.playStarted).count();
+    if (ran < 10.0) g.message = "THE GAME STOPPED AS IT STARTED" + (code ? " (CODE " + std::to_string(code) + ")" : std::string()) + " \xC2\xB7 SEE " + g.playLog + " IN ITS FOLDER";
 }
 
 // ---- disc images: recognised by what is on them --------------------------------------------------------------------
@@ -433,6 +472,163 @@ void scanFolder(const std::string& folder) {
     else { shown.message.clear(); if (shown.disc.empty()) for (int i = 0; i < kGames; ++i) if (!g_games[i].disc.empty() && g_games[i].state == State::New) { g_selected = i; break; } }
 }
 
+// ---- Import save -----------------------------------------------------------------------------------------------------
+// GitHub issue 1 asked for cheats; the user's answer (2026-12-03) is the player's own finished save instead, as a
+// real memory card would take one: the game is untouched. A .max or .psu file, chosen with IMPORT SAVE or dropped
+// on the window, is unpacked into the shown game's memory card, which is a folder (<game>\saves\mc0\<save folder>).
+// A save names its game in its folder (BASLUS-20645TC3): one for another game, or for another region's disc, is
+// refused. A save already there is asked about, and moved to saves\backup <date> before the new one is written.
+//
+// The panel: the launcher's one pop-up (the user, 2026-12-03: "a little pop-up to confirm if a save is imported"),
+// a heading and two lines over the dimmed sheet, with OK, or two answers for a question (REPLACE and KEEP MINE for a
+// save). kind: what it is about, for its answer: 0 a save, 1 an update found (DOWNLOAD AND INSTALL / LATER), 2 the
+// update's download (a bar and CANCEL; its lines follow the download), 3 the update ready on Linux (OK closes).
+struct Panel {
+    bool open = false, red = false, question = false;
+    std::string title, lines[2];
+    int openedFrame = 0;
+    std::string kicker = "SAVE", yes = "REPLACE", no = "KEEP MINE";
+    int kind = 0;
+} g_panel;
+int g_frame = 0;
+Save g_pendingSave; int g_pendingGame = -1; std::string g_pendingBackup;
+
+void panelShow(const std::string& title, const std::string& one, const std::string& two, bool red, bool question = false) {
+    g_panel = Panel{true, red, question, title, {one, two}, g_frame};
+}
+void panelUpdate(int kind, const std::string& title, const std::string& one, const std::string& two, bool red = false, bool question = false,
+                 const char* yes = "", const char* no = "") {
+    g_panel = Panel{true, red, question, title, {one, two}, g_frame, "UPDATE", yes, no, kind};
+}
+// The folders on a game's card that are this game's saves (their names begin "BA" and the disc's code).
+std::vector<fs::path> savesOf(const Game& g) {
+    std::vector<fs::path> found; std::error_code ec;
+    const std::string start = std::string("BA") + g.serial;
+    for (fs::directory_iterator it(g.folder / "saves" / "mc0", ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_directory(ec) || u8(it->path().filename()).rfind(start, 0) != 0) continue;
+        if (!fs::is_empty(it->path(), ec) && !ec) found.push_back(it->path());
+    }
+    return found;
+}
+void writeSave() {
+    if (g_pendingGame < 0) return;
+    Game& g = g_games[g_pendingGame];
+    const Save save = std::move(g_pendingSave); g_pendingSave = Save{}; g_pendingGame = -1;
+    std::error_code ec;
+    const fs::path card = g.folder / "saves" / "mc0";
+    const auto failed = [&] { panelShow("SAVE NOT IMPORTED", "THE SAVE COULD NOT BE WRITTEN TO THE GAME'S FOLDER", "NOTHING OF YOURS WAS REMOVED", true); };
+    const std::vector<fs::path> mine = savesOf(g);
+    if (!mine.empty()) {                                         // the player's own: moved away whole, never deleted
+        const fs::path backup = g.folder / "saves" / fs::u8path(g_pendingBackup);
+        fs::create_directories(backup, ec);
+        for (const fs::path& p : mine) { if (!ec) fs::rename(p, backup / p.filename(), ec); }
+        if (ec) { failed(); return; }
+    }
+    const fs::path target = card / fs::u8path(save.folder);
+    fs::create_directories(target, ec);
+    if (ec) { failed(); return; }
+    for (const SaveFile& f : save.files) {
+        std::ofstream out(target / fs::u8path(f.name), std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(f.data.data()), static_cast<std::streamsize>(f.data.size()));
+        if (!out) { failed(); return; }
+    }
+    panelShow("SAVE IMPORTED", std::string(g.full) + " LOADS IT THE NEXT TIME IT STARTS", "", false);
+}
+void offerSave(const std::string& path) {
+    Game& g = g_games[g_selected];
+    if (g.state != State::Ready) { panelShow("INSTALL THE GAME FIRST", std::string(g.full) + " IS NOT INSTALLED YET", "A SAVE IS IMPORTED INTO AN INSTALLED GAME", true); return; }
+    if (g.play) { panelShow("CLOSE THE GAME FIRST", std::string(g.full) + " IS RUNNING", "IT WOULD WRITE ITS OWN SAVE OVER THE IMPORTED ONE", true); return; }
+    Save save; std::string why;
+    if (!saveRead(path, save, why)) { panelShow("NOT A SAVE", why, "", true); return; }
+    const std::string start = std::string("BA") + g.serial;
+    if (save.folder.rfind(start, 0) != 0) {
+        const std::string heading = std::string("NOT A ") + g.name + " SAVE";
+        for (const Game& other : g_games)
+            if (save.folder.rfind(std::string("BA") + other.serial, 0) == 0) {
+                panelShow(heading, std::string("THAT SAVE IS FOR ") + other.name + " (" + other.serial + ")", "IMPORT IT FROM THAT GAME AT THE LEFT", true);
+                return;
+            }
+        // another game altogether, or one of these from another region's disc (BESLES-..., BISLPS-...)
+        panelShow(heading, "THAT SAVE IS FOR ANOTHER GAME OR REGION (" + upper(save.folder.substr(0, 12)) + ")", std::string("THIS GAME'S SAVES BEGIN ") + start, true);
+        return;
+    }
+    g_pendingSave = std::move(save); g_pendingGame = g_selected;
+    if (savesOf(g).empty()) { writeSave(); return; }
+    // a name for the backup that is not taken: backup <date>, then backup <date> (2), ...
+    char date[16]; { const std::time_t now = std::time(nullptr); std::tm tm{}; localtime_s(&tm, &now); std::strftime(date, sizeof(date), "%Y-%m-%d", &tm); }
+    std::error_code ec;
+    g_pendingBackup = std::string("backup ") + date;
+    for (int n = 2; fs::exists(g.folder / "saves" / fs::u8path(g_pendingBackup), ec) && n < 1000; ++n) g_pendingBackup = std::string("backup ") + date + " (" + std::to_string(n) + ")";
+    panelShow("REPLACE YOUR SAVE?", std::string("YOU ALREADY HAVE A ") + g.name + " SAVE", "YOURS IS KEPT IN SAVES\\" + upper(g_pendingBackup), false, true);
+}
+// The panel's answer: `first` is its first button (OK, REPLACE, DOWNLOAD AND INSTALL), else the other way out
+// (KEEP MINE, LATER, B, Escape). The download's panel: either is CANCEL.
+bool g_quitForUpdate = false;                                   // the Linux update is ready: the launcher closes
+bool anyGameBusy() { for (const Game& g : g_games) if (g.play || g.install || g.prepare) return true; return false; }
+void panelAnswer(bool first) {
+    const bool question = g_panel.question;
+    const int kind = g_panel.kind;
+    g_panel.open = false;
+    if (kind == 1 && first) {
+        if (anyGameBusy()) { panelUpdate(1, "CLOSE THE GAME FIRST", "A GAME IS RUNNING OR BEING INSTALLED", "UPDATE WHEN IT HAS FINISHED", true); updateForget(); return; }
+        updateInstall(g_base);
+        panelUpdate(2, "DOWNLOADING " + updateStatus().version, "", "", false, false, "CANCEL");
+        return;
+    }
+    if (kind == 2) { updateCancel(); return; }
+    if (kind == 3) { g_quitForUpdate = true; return; }
+    if (kind == 1) { updateForget(); return; }
+    if (question && first) writeSave();
+    else { g_pendingSave = Save{}; g_pendingGame = -1; }
+}
+// What the update is doing, each pass: its panel opened, kept up to date and closed as it goes.
+void updatePoll() {
+    static UpdateState was = UpdateState::Idle;
+    const UpdateStatus u = updateStatus();
+    char mb[64];
+    std::snprintf(mb, sizeof(mb), "%llu MB", static_cast<unsigned long long>((u.size + 999999) / 1000000));
+    if (u.state == UpdateState::Downloading && g_panel.open && g_panel.kind == 2) {
+        char line[96];
+        std::snprintf(line, sizeof(line), "%llu OF %llu MB", static_cast<unsigned long long>(u.got / 1000000), static_cast<unsigned long long>((u.size + 999999) / 1000000));
+        g_panel.lines[0] = line;
+        g_panel.lines[1] = updateForLinux() ? "THE LAUNCHER CLOSES TO INSTALL IT AND OPENS AGAIN" : "THE LAUNCHER RESTARTS BY ITSELF WHEN IT IS DONE";
+    }
+    if (u.state == was) return;
+    was = u.state;
+    switch (u.state) {
+    case UpdateState::Newer:
+        panelUpdate(1, "VERSION " + u.version + " IS OUT", std::string("YOU HAVE ") + LAUNCHER_VERSION + " \xC2\xB7 " + mb + " TO DOWNLOAD",
+                    "GAMES AND SAVES STAY; EACH GAME INSTALLS AGAIN", false, true, "DOWNLOAD AND INSTALL", "LATER");
+        break;
+    case UpdateState::Latest:
+        panelUpdate(0, "YOU HAVE THE LATEST", std::string(LAUNCHER_VERSION) + " IS THE NEWEST VERSION", "");
+        g_panel.kicker = "UPDATE";
+        updateForget();
+        break;
+    case UpdateState::Failed:
+        panelUpdate(0, g_panel.open && g_panel.kind == 2 ? "UPDATE NOT INSTALLED" : "COULD NOT CHECK FOR UPDATES", u.error, "NOTHING WAS CHANGED", true);
+        g_panel.kicker = "UPDATE";
+        updateForget();
+        break;
+    case UpdateState::Installing:
+        if (g_panel.open && g_panel.kind == 2) { g_panel.title = "INSTALLING " + u.version; g_panel.lines[0] = "THE DOWNLOAD MATCHES ITS CHECKSUM"; g_panel.yes = ""; }
+        break;
+    case UpdateState::Installed:
+        if (updateForLinux()) {
+            panelUpdate(3, "READY TO INSTALL " + u.version, "THE LAUNCHER CLOSES NOW AND OPENS AGAIN BY ITSELF", "", false, false, "OK");
+        } else {
+            std::string why;
+            if (updateRestart(g_base, why)) g_quitForUpdate = true;
+            else panelUpdate(0, "UPDATE INSTALLED", why, "", true);
+        }
+        break;
+    case UpdateState::Idle:
+        if (g_panel.open && g_panel.kind == 2) g_panel.open = false;     // cancelled
+        break;
+    default: break;
+    }
+}
+
 // ---- Add to Steam ----------------------------------------------------------------------------------------------------
 // A game's shortcut starts the launcher with `--run <id>`: the launcher starts that game with no window of its own
 // and stays until the game ends (so Steam shows it as running), and the launch settings stay in one place. Its
@@ -463,6 +659,23 @@ void addToSteam(Game* game) {
     if (steamAdd(sc, why, running) == 0) { shown.message = why; return; }
     if (linuxStart && *linuxStart) running = true;           // Steam on Linux is not a process this can see: say both
     shown.note = upper(sc.name) + (running ? " IS IN STEAM'S LIST \xC2\xB7 CLOSE STEAM AND OPEN IT AGAIN TO SEE IT" : " IS IN STEAM'S LIST \xC2\xB7 IT SHOWS THE NEXT TIME STEAM STARTS");
+}
+
+// ---- Add to desktop --------------------------------------------------------------------------------------------------
+// GitHub issue 8 ("an option or cli command to bypass the launcher"): the same `--run <id>` a Steam shortcut uses,
+// as a Windows shortcut on the desktop with the game's own icon. Windows only: under the Linux start file the
+// button is not shown (a Linux desktop wants a .desktop file, not built).
+bool desktopOffered() { const char* linuxStart = std::getenv("LAUNCHER_LINUX_START"); return !(linuxStart && *linuxStart); }
+void addToDesktop(Game& game) {
+    static const struct { const char* id; const char* title; } kTitles[] = {{"tc2", "Time Crisis II"}, {"tc3", "Time Crisis 3"}, {"cz", "Time Crisis - Crisis Zone"}};
+    std::string here = g_base; while (!here.empty() && (here.back() == '\\' || here.back() == '/')) here.pop_back();
+    std::string name = game.full;
+    for (const auto& t : kTitles) if (!std::strcmp(t.id, game.id)) name = t.title;       // a file name: no colon
+    game.message.clear(); game.note.clear();
+    std::string why;
+    if (desktopShortcut(name, here + "\\CrisisLauncher.exe", std::string("--run ") + game.id, here, u8(game.folder / "game" / "ps2EntryRunner.exe"), why))
+        game.note = std::string(game.full) + " IS ON YOUR DESKTOP \xC2\xB7 IT STARTS THE GAME WITHOUT THE LAUNCHER";
+    else game.message = why;
 }
 
 // ---- drawing ---------------------------------------------------------------------------------------------------
@@ -498,6 +711,7 @@ bool draw() {      // returns false when QUIT was chosen
     bool run = true;
     Game& sel = g_games[g_selected];
     const Color accent = sel.accent;
+    g_mouseOff = g_panel.open;                               // the panel, drawn last, takes the mouse back
     ClearBackground(kInk);
     // the sheet, its top line and the accent spine with its ticks
     const float sx = kSheetX, sy = kSheetY, sw = g_sheetW, sh = g_sheetH;
@@ -508,7 +722,9 @@ bool draw() {      // returns false when QUIT was chosen
     // the window's controls: minimise, full screen (or back to a window), close
     for (int i = 0; i < 3; ++i) {
         const float bx = ctlX() + i * (kCtlW + kCtlGap), mx = bx + kCtlW * 0.5f, my = kCtlY + kCtlH * 0.5f;
+        g_mouseOff = false;                                  // the window's own controls work with the panel up too
         const bool hot = mouseIn(bx, kCtlY, kCtlW, kCtlH);
+        g_mouseOff = g_panel.open;
         if (hot) box(bx, kCtlY, kCtlW, kCtlH, i == 2 ? kRed : paper(0.14f));
         const Color c = hot ? kPaper : kDim;
         if (i == 0) line(mx - 5.0f, my + 4.0f, mx + 5.0f, my + 4.0f, c);
@@ -528,6 +744,23 @@ bool draw() {      // returns false when QUIT was chosen
         sight(gap, 113.0f, 40.0f, 150.0f, 240.0f, sy + 1.0f, 166.0f, Color{accent.r, accent.g, accent.b, 120}, kRed);
     }
     text(kLight, "crisis launcher", x0 - 3.0f, 66.0f, 88.0f, kPaper, -0.5f);
+    // the version beside the title, and CHECK FOR UPDATES (the user, 2026-12-05: mock-up A)
+    {
+        const std::string version = std::string("V") + LAUNCHER_VERSION;
+        const float vx = x0 - 3.0f + textWidth(kLight, "crisis launcher", 88.0f, -0.5f) + 16.0f;
+        text(kMono, version, vx, kVersionY, 15.0f, kSteel, 2.0f);
+        const UpdateState us = updateStatus().state;
+        const bool busy = us == UpdateState::Checking || us == UpdateState::Downloading || us == UpdateState::Installing;
+        const char* label = us == UpdateState::Checking ? "CHECKING..." : "CHECK FOR UPDATES";
+        g_updateBox[0] = vx + textWidth(kMono, version, 15.0f, 2.0f) + 16.0f;
+        g_updateBox[2] = textWidth(kMono, "CHECK FOR UPDATES", 12.0f, 1.5f) + 20.0f;
+        const float bx = g_updateBox[0], by = g_updateBox[1], bw = g_updateBox[2], bh = g_updateBox[3];
+        const bool hot = !busy && mouseIn(bx, by, bw, bh);
+        if (hot) box(bx, by, bw, bh, paper(0.08f));
+        frame(bx, by, bw, bh, hot ? kPaper : paper(0.7f));
+        text(kMono, label, bx + 10.0f, by + 6.0f, 12.0f, busy ? kDim : kPaper, 1.5f);
+        if (hot && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) updateCheck(LAUNCHER_VERSION);
+    }
     box(x0, 168.0f, 200.0f, 6.0f, accent); box(x0 + 200.0f, 173.0f, x1 - x0 - 200.0f, 1.0f, paper(0.35f));
     // the games down the side
     const float top = 192.0f, bottom = sy + sh - 98.0f;
@@ -629,11 +862,25 @@ bool draw() {      // returns false when QUIT was chosen
         if (!sel.message.empty()) text(kMono, fitted(sel.message, cw, 12.0f, 1.5f), cx, y + 12.0f, 12.0f, kRed, 1.5f);
         else if (!sel.note.empty()) text(kMono, fitted(sel.note, cw, 12.0f, 1.5f), cx, y + 12.0f, 12.0f, kSteel, 1.5f);
         const char* playLabel = sel.play ? "RUNNING" : "PLAY";
-        const float bw = buttonWidth(playLabel), b2 = buttonWidth("ADD TO STEAM");
+        // two rows (the user's pick of two mock-ups, 2026-12-03): the shortcuts above, the game's own actions below
+        const float bw = buttonWidth(playLabel), b2 = buttonWidth("ADD TO STEAM"), b3 = buttonWidth("OPEN FOLDER");
+        const float by2 = by - kButtonHeight - 14.0f;
+        if (button("ADD TO STEAM", cx, by2, b2, Color{}, kPaper, paper(0.7f))) addToSteam(&sel);
+        if (desktopOffered() && button("ADD TO DESKTOP", cx + b2 + 14.0f, by2, buttonWidth("ADD TO DESKTOP"), Color{}, kPaper, paper(0.7f))) addToDesktop(sel);
         if (button(playLabel, cx, by, bw, sel.play ? Color{} : accent, sel.play ? kDim : kInk, sel.play ? paper(0.25f) : Color{}, !sel.play)) startPlay(sel);
-        if (button("ADD TO STEAM", cx + bw + 14.0f, by, b2, Color{}, kPaper, paper(0.7f))) addToSteam(&sel);
-        if (button("OPEN FOLDER", cx + bw + 14.0f + b2 + 14.0f, by, buttonWidth("OPEN FOLDER"), Color{}, kPaper, paper(0.7f)))
+        // PLAY IN VR beside PLAY, where it is offered (vrOffered)
+        float bx = cx + bw + 14.0f;
+        if (sel.vr) {
+            const float bv = buttonWidth("PLAY IN VR");
+            if (button("PLAY IN VR", bx, by, bv, Color{}, sel.play ? kDim : kPaper, sel.play ? paper(0.25f) : accent, !sel.play)) startPlay(sel, true);
+            bx += bv + 14.0f;
+        }
+        if (button("OPEN FOLDER", bx, by, b3, Color{}, kPaper, paper(0.7f)))
             openFolder(u8(sel.folder));
+        if (button("IMPORT SAVE", bx + b3 + 14.0f, by, buttonWidth("IMPORT SAVE"), Color{}, kPaper, paper(0.7f))) {
+            std::string chosen;
+            if (chooseSaveFile(chosen)) offerSave(chosen);
+        }
     }
     // the foot: what the controller's buttons do, and QUIT
     box(x0, sy + sh - 86.0f, x1 - x0, 1.0f, paper(0.14f));
@@ -642,19 +889,50 @@ bool draw() {      // returns false when QUIT was chosen
         text(kMono, key, hx, sy + sh - 60.0f, 13.0f, accent, 1.5f); hx += textWidth(kMono, key, 13.0f, 1.5f) + 9.0f;
         text(kMono, what, hx, sy + sh - 60.0f, 13.0f, kSteel, 1.5f); hx += textWidth(kMono, what, 13.0f, 1.5f) + 22.0f;
     };
-    hint("A", "SELECT"); hint("B", "BACK"); hint("LB / RB", "GAME"); hint("MOUSE", "CLICK OR DROP A DISC");
+    hint("A", "SELECT"); hint("B", "BACK"); hint("LB / RB", "GAME"); hint("MOUSE", "CLICK OR DROP A DISC OR A SAVE");
     const float qw = buttonWidth("QUIT"), lw = buttonWidth("ADD LAUNCHER TO STEAM");
     if (button("ADD LAUNCHER TO STEAM", x1 - qw - 14.0f - lw, sy + sh - 76.0f, lw, Color{}, kPaper, paper(0.7f))) addToSteam(nullptr);
     if (button("QUIT", x1 - qw, sy + sh - 76.0f, qw, kRed, kPaper, Color{})) run = false;
     text(kMono, "UNOFFICIAL PC PORTS. REQUIRES YOUR OWN DISCS. TIME CRISIS AND CRISIS ZONE ARE TRADEMARKS OF BANDAI NAMCO ENTERTAINMENT INC.",
          x0, sy + sh - 15.0f, 11.0f, kDim, 1.0f);
+    // the panel, over everything: the sheet dimmed, a heading, two lines, its buttons
+    g_mouseOff = false;
+    if (g_panel.open) {
+        const bool bar = g_panel.kind == 2;
+        const float pw = 560.0f, ph = bar ? 232.0f : 212.0f, px = sx + std::floor((sw - pw) * 0.5f), py = sy + std::floor((sh - ph) * 0.5f) + 10.0f;
+        box(sx, sy, sw, sh, Color{kGround.r, kGround.g, kGround.b, 184});
+        box(px, py, pw, ph, Color{0x14, 0x16, 0x1A, 255}); box(px, py, pw, 1.0f, kPaper);
+        box(px, py + 1.0f, 6.0f, ph - 1.0f, g_panel.red ? kRed : accent);
+        const float tx = px + 34.0f, tw = pw - 34.0f - 28.0f;
+        text(kMono, g_panel.kicker, tx, py + 26.0f, 12.0f, kSteel, 2.0f);
+        text(kMedium, g_panel.title, tx, py + 44.0f, 30.0f, kPaper, 0.5f);
+        text(kMono, fitted(g_panel.lines[0], tw, 12.0f, 1.5f), tx, py + 92.0f, 12.0f, kPaper, 1.5f);
+        text(kMono, fitted(g_panel.lines[1], tw, 12.0f, 1.5f), tx, py + 111.0f, 12.0f, kDim, 1.5f);
+        if (bar) {
+            const UpdateStatus u = updateStatus();
+            const float f = u.size ? std::min(1.0f, static_cast<float>(static_cast<double>(u.got) / static_cast<double>(u.size))) : 0.0f;
+            box(tx, py + 140.0f, tw, 10.0f, paper(0.12f)); box(tx, py + 140.0f, tw * f, 10.0f, accent);
+        }
+        const float pby = py + ph - kButtonHeight - 24.0f;
+        const bool live = g_frame > g_panel.openedFrame;     // not the click that opened it
+        const std::string firstLabel = g_panel.question ? g_panel.yes : !g_panel.yes.empty() ? g_panel.yes : "OK";
+        const char* first = firstLabel.c_str();
+        const float fw = buttonWidth(first);
+        const bool filled = (g_panel.question || !g_panel.red) && !bar;
+        // (while it installs, the download's panel has no button: nothing can be stopped half way)
+        const bool none = bar && g_panel.yes.empty();
+        const bool one = !none && button(first, tx, pby, fw, filled ? accent : Color{}, filled ? kInk : kPaper, filled ? Color{} : paper(0.7f));
+        const bool two = g_panel.question && button(g_panel.no.c_str(), tx + fw + 14.0f, pby, buttonWidth(g_panel.no.c_str()), Color{}, kPaper, paper(0.7f));
+        if (live && (one || two)) panelAnswer(one);
+    }
     return run;
 }
 Game* gameById(const std::string& id) { for (Game& g : g_games) if (id == g.id) return &g; return nullptr; }
 }
 
 int main(int argc, char** argv) {
-    std::string shot, select, states, install, play, quitAfter, offer, scan, runId, steamTest; double shotAfter = 0.0; int fullTest = 0;
+    std::string shot, select, states, install, play, quitAfter, offer, scan, runId, steamTest, answer, desktopTest; bool runVr = false; double shotAfter = 0.0; int fullTest = 0;
+    double quitIn = 0.0; std::string drawCount; int checkUpdateAt = 0;   // tests of drawing while covered: quit after n seconds, write how many passes drew
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string key = argv[i], value = argv[i + 1];
         if (key == "--shot") shot = value;
@@ -668,10 +946,17 @@ int main(int argc, char** argv) {
         else if (key == "--offer") offer = value;
         else if (key == "--scan") scan = value;
         else if (key == "--run") runId = value;
+        else if (key == "--run-vr") { runId = value; runVr = true; }
         else if (key == "--steam-add") steamTest = value;
+        else if (key == "--answer") answer = value;
+        else if (key == "--desktop-add") desktopTest = value;
+        else if (key == "--quit-in") quitIn = std::atof(value.c_str());
+        else if (key == "--draw-count") drawCount = value;
+        else if (key == "--check-update") checkUpdateAt = std::atoi(value.c_str());   // test: CHECK FOR UPDATES pressed at that pass
     }
     SetTraceLogLevel(LOG_WARNING);
     g_base = GetApplicationDirectory();
+    updateCleanUp(g_base);                                       // what an earlier update left
 
     // where each game's folder is: games\<id> beside the exe, or as launcher.ini says
     std::map<std::string, std::string> named;
@@ -705,7 +990,7 @@ int main(int argc, char** argv) {
         const char* timesText = std::getenv("LAUNCHER_TEST_RUN_TIMES");
         const int times = timesText ? std::max(1, std::atoi(timesText)) : 1;
         for (int i = 0; i < times; ++i) {
-            startPlay(*g);
+            startPlay(*g, runVr);
             if (!g->play) return 1;
             while (g->play) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); pollPlay(*g); }
         }
@@ -718,6 +1003,11 @@ int main(int argc, char** argv) {
         if (const char* file = std::getenv("LAUNCHER_RESULT")) std::ofstream(file) << (shown.message.empty() ? shown.note : "FAILED: " + shown.message) << "\n";
         return shown.message.empty() ? 0 : 1;
     }
+    if (Game* g = gameById(desktopTest)) {                     // test: the shortcut with no window (LAUNCHER_DESKTOP_DIR)
+        addToDesktop(*g);
+        if (const char* file = std::getenv("LAUNCHER_RESULT")) std::ofstream(file) << (g->message.empty() ? g->note : "FAILED: " + g->message) << "\n";
+        return g->message.empty() ? 0 : 1;
+    }
     SetConfigFlags(FLAG_WINDOW_UNDECORATED | FLAG_VSYNC_HINT);
     InitWindow(static_cast<int>(kSheetW), static_cast<int>(kSheetH), "Crisis Launcher");
     SetExitKey(KEY_NULL);
@@ -728,14 +1018,14 @@ int main(int argc, char** argv) {
         const int mw = GetMonitorWidth(monitor), mh = GetMonitorHeight(monitor);
         if (mw > 0 && mh > 0) SetWindowPosition(static_cast<int>(at.x) + (mw - GetScreenWidth()) / 2, static_cast<int>(at.y) + (mh - GetScreenHeight()) / 2);
     }
-    if (!offer.empty()) offerDisc(offer);
+    if (!offer.empty()) { if (saveLooksLikeOne(offer)) offerSave(offer); else offerDisc(offer); }
     if (!scan.empty()) scanFolder(scan);
     if (const size_t eq = install.find('='); eq != std::string::npos)
         if (Game* g = gameById(install.substr(0, eq))) { g_selected = static_cast<int>(g - g_games); startInstall(*g, install.substr(eq + 1)); }
     if (Game* g = gameById(play)) { g_selected = static_cast<int>(g - g_games); startPlay(*g); }
     bool playStarted = gameById(play) && gameById(play)->play;
 
-    int frames = 0; bool run = true;
+    int frames = 0, drawn = 0; bool run = true;
     const double started = GetTime();
     while (run && !WindowShouldClose()) {
         const float w = static_cast<float>(GetScreenWidth()), h = static_cast<float>(GetScreenHeight());
@@ -761,7 +1051,13 @@ int main(int argc, char** argv) {
             int move = 0;
             if (IsKeyPressed(KEY_DOWN) || (pressed & (kPadDown | kPadRB))) move = 1;
             if (IsKeyPressed(KEY_UP) || (pressed & (kPadUp | kPadLB))) move = -1;
-            if (!testing) {
+            if (g_panel.open) {
+                // the panel takes the keys and the controller: Enter or A its first button, Escape or B the way out
+                const bool installing = g_panel.kind == 2 && g_panel.yes.empty();
+                if (!answer.empty() && g_frame == g_panel.openedFrame + 3 && g_panel.question) panelAnswer(answer == "yes");
+                else if (!testing && g_panel.kind != 2 && (IsKeyPressed(KEY_ENTER) || (pressed & kPadA))) panelAnswer(true);
+                else if (!testing && !installing && (IsKeyPressed(KEY_ESCAPE) || (pressed & kPadB))) panelAnswer(false);
+            } else if (!testing) {
                 g_selected = (g_selected + move + kGames) % kGames;
                 Game& g = g_games[g_selected];
                 if (IsKeyPressed(KEY_ENTER) || (pressed & kPadA)) {
@@ -774,7 +1070,7 @@ int main(int argc, char** argv) {
         }
         if (IsFileDropped()) {
             const FilePathList list = LoadDroppedFiles();
-            if (list.count > 0) offerDisc(list.paths[0]);
+            if (list.count > 0 && !g_panel.open) { if (saveLooksLikeOne(list.paths[0])) offerSave(list.paths[0]); else offerDisc(list.paths[0]); }
             UnloadDroppedFiles(list);
         }
         // Moving the window: held by the title's band (not by the controls); a double
@@ -787,7 +1083,8 @@ int main(int argc, char** argv) {
             // (exact, but one or two frames behind: measured 14.6 ms, and the user saw "a little bit of lag").
             static double lastPress = -1.0;
             const bool full = g_fullScreen;
-            const bool grip = mouseIn(kSheetX, kSheetY, g_sheetW, 134.0f) && !mouseIn(ctlX() - 4.0f, kSheetY, g_sheetW, kCtlH + 16.0f);
+            const bool grip = mouseIn(kSheetX, kSheetY, g_sheetW, 134.0f) && !mouseIn(ctlX() - 4.0f, kSheetY, g_sheetW, kCtlH + 16.0f) &&
+                              !mouseIn(g_updateBox[0], g_updateBox[1], g_updateBox[2], g_updateBox[3]);
             // (also in a test run: the user tried to move a window that an automatic install had opened, 2026-11-30)
             if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && grip) {
                 const bool second = GetTime() - lastPress < 0.35;
@@ -796,11 +1093,34 @@ int main(int argc, char** argv) {
                 else if (!full) moveWindowWithMouse(GetWindowHandle());
             }
         }
-        BeginDrawing();
-        run = draw();
-        // a hairline round the window, so its edge shows on a dark desktop
-        DrawRectangleLines(0, 0, GetScreenWidth(), GetScreenHeight(), paper(0.22f));
-        EndDrawing();
+        // the update, each pass (also while the window is covered); a test press of CHECK FOR UPDATES
+        if (checkUpdateAt > 0 && frames == checkUpdateAt) updateCheck(LAUNCHER_VERSION);
+        updatePoll();
+        if (g_quitForUpdate) break;
+        // Drawn only while the window is in front, or when what it shows has changed (GitHub issue 3: the launcher
+        // stopped responding after a few minutes behind another program). Behind other windows a pass only reads
+        // input and waits 50 ms, so no picture is presented while the window is covered.
+        static std::string shown; static bool wasFocused = false;
+        const bool focused = IsWindowFocused();
+        std::string now = std::to_string(g_selected) + '|' + (g_panel.open ? g_panel.title + g_panel.lines[0] + g_panel.lines[1] : "") + '|' +
+                          std::to_string(GetScreenWidth()) + 'x' + std::to_string(GetScreenHeight());
+        for (const Game& g : g_games)
+            now += '|' + std::to_string(static_cast<int>(g.state)) + ',' + std::to_string(g.percent) + ',' + std::to_string(g.step) + ',' + g.stepText + ',' +
+                   std::to_string(g.shadersDone) + '/' + std::to_string(g.shadersTotal) + ',' + g.message + ',' + g.note + ',' + g.disc + ',' +
+                   (g.play ? "p" : "") + (g.install ? "i" : "") + (g.prepare ? "s" : "");
+        if (focused || !shot.empty() || frames < 8 || focused != wasFocused || now != shown) {
+            BeginDrawing();
+            run = draw();
+            // a hairline round the window, so its edge shows on a dark desktop
+            DrawRectangleLines(0, 0, GetScreenWidth(), GetScreenHeight(), paper(0.22f));
+            EndDrawing();
+            shown = std::move(now); ++drawn;
+        } else {
+            PollInputEvents();
+            WaitTime(0.05);
+        }
+        wasFocused = focused;
+        if (quitIn > 0.0 && GetTime() - started >= quitIn) break;
         if (g_wantMinimise) { g_wantMinimise = false; MinimizeWindow(); }
         // Full screen and back, done here: the window stays the launcher's own (never decorated) and is given the
         // monitor's place and size, then its own again. Not raylib's ToggleBorderlessWindowed: coming back from it,
@@ -819,7 +1139,7 @@ int main(int argc, char** argv) {
             }
             g_fullScreen = !g_fullScreen;
         }
-        ++frames;
+        ++frames; g_frame = frames;
         if (!shot.empty() && (shotAfter > 0.0 ? GetTime() - started >= shotAfter : frames == 8)) { {
             // Drawn once more into a picture of its own, not read back from the window: an overlay another program
             // draws over the window (the orange FPS box on the development PC) covered the title in window pictures,
@@ -838,6 +1158,7 @@ int main(int argc, char** argv) {
         if (quitAfter == "play" && playStarted && !playing) break;
         if (quitAfter == "play" && !playStarted && frames > 8) break;
     }
+    if (!drawCount.empty()) { std::ofstream out(drawCount); out << "passes " << frames << " drawn " << drawn << " seconds " << GetTime() - started << "\n"; }
     for (Game& g : g_games) { if (g.install) { runStop(g.install); runFree(g.install); } if (g.prepare) { runStop(g.prepare); runFree(g.prepare); } if (g.play) runFree(g.play); }
     for (auto& f : g_fonts) UnloadFont(f.second.font);
     CloseWindow();

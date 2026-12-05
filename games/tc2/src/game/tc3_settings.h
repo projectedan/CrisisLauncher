@@ -5,6 +5,11 @@
 #include <cstdint>
 
 enum { kBindTrigger, kBindAction, kBindStart, kBindSelect, kBindUp, kBindDown, kBindLeft, kBindRight, kTc3Binds };
+// The controller's and the Wii Remote's tables have one more action: the Quick Menu (the keyboard's is F1, fixed).
+constexpr int kBindMenu = kTc3Binds, kTc3PadBinds = kTc3Binds + 1;
+// A slot of those tables holds one button (the device's own bit: kPad* in tc3_pad.h, kWii* in tc3_wiimote.h), 0 for
+// empty, or for the controller this value: Back and Start pressed together.
+constexpr int kTc3PadChord = 0x10000;
 
 struct Tc3Settings {
     std::atomic<int> crosshair{1};        // 0 off, 1 on
@@ -29,18 +34,47 @@ struct Tc3Settings {
     // right (kTc3Binds). No weapon-change key (2026-11-20): with a GunCon the game changes weapon when the trigger is
     // pulled in cover.
     std::atomic<int> bind[kTc3Binds][2] = {{{1}, {0}}, {{2}, {0x20}}, {{0x1B}, {0}}, {{9}, {0}}, {{'W'}, {0}}, {{'S'}, {0}}, {{'A'}, {0}}, {{'D'}, {0}}};
-    // The controller's layout is fixed (user, 2026-11-20; tc3_guncon.cpp padToGun): RB and RT the trigger, X and Y the
-    // gun's A, B and A the gun's B, LB and LT the gun's C, the d-pad the gun's d-pad, Start and Back the gun's Start and
-    // Select. padSwapSides 1: LB and LT the trigger, RB and RT the gun's C (the CONTROLS page's TRIGGER line, shown
-    // with the controller in use).
+    // The controller's and the Wii Remote's buttons (2026-12-03, GitHub issue 1: the Quick Menu on the remote's minus
+    // button): two slots an action as the keyboard has, in the order above with the Quick Menu last (kTc3PadBinds).
+    // The values here are what the layouts were while they were fixed. A button in no slot keeps what it did then
+    // where that was the gun's B or C (tc3_guncon.cpp: the controller's A and B, its shoulder buttons and triggers;
+    // the remote's 1 and 2), which in play do what the action button does.
+    //                                     trigger           action            start         select        up            down
+    std::atomic<int> padBind[kTc3PadBinds][2] = {{{0x0800}, {0x0200}}, {{0x4000}, {0x8000}}, {{0x0010}, {0}}, {{0x0020}, {0}}, {{0x0001}, {0}}, {{0x0002}, {0}},
+                                                 {{0x0004}, {0}}, {{0x0008}, {0}}, {{kTc3PadChord}, {0}}};   // left, right, the Quick Menu
+    // The VR controller's table, the same way (tc3_vr.h's kTc3Vr... bits): trigger; grip, A or X; B or Y; no Select;
+    // the thumbstick's four ways; the Quick Menu on the thumbstick's click and the left controller's menu button.
+    std::atomic<int> vrBind[kTc3PadBinds][2] = {{{1}, {0}}, {{2}, {4}}, {{8}, {0}}, {{0}, {0}}, {{32}, {0}}, {{64}, {0}}, {{128}, {0}}, {{256}, {0}}, {{16}, {512}}};
+    // In VR: the action button is held for as long as the gun points at the screen and let go when it points away
+    // (the user, 2026-12-05), so hiding and reloading is aiming off the screen. 0 off, 1 on.
+    std::atomic<int> vrAutoCover{1};
+    // In VR, DISPLAY's SMOOTH MOTION: each headset picture is a mix of the game's two newest by how far the time
+    // is between them. Evens out a 60-a-second game in a headset at 72, 80 or 90 at the price of doubled edges and
+    // about 8 ms; not used when the headset's rate is a multiple of 60. 0 off, 1 on.
+    std::atomic<int> vrSmooth{0};
+    // The Quick Menu's VR tab (tc3_vr.cpp uses them): the virtual screen's width and its distance in centimetres
+    // (200..1600, 150..1600; they were up to 800 until the user "maxed out" both, 2026-12-05), its curve (0 flat,
+    // 1 slight, 2 strong), the gun's tilt in degrees + 60 (0..90: the barrel tipped 60 down to 30 up; it was 30 each
+    // way, and the user wanted "more bottom end"), the other hand as a second gun (0 off, 1 on), and the gun hand
+    // (0 left, 1 right).
+    std::atomic<int> vrSize{400}, vrDistance{420}, vrCurve{0}, vrGunTilt{60}, vrDoubleGun{0}, vrGunHand{1};
+    std::atomic<int> wiiBind[kTc3PadBinds][2] = {{{0x0400}, {0}}, {{0x0800}, {0}}, {{0x0010}, {0}}, {{0x1000}, {0}}, {{0x0008}, {0}}, {{0x0004}, {0}},
+                                                 {{0x0001}, {0}}, {{0x0002}, {0}}, {{0x8000}, {0}}};
+    // No longer a setting of its own (it was the CONTROLS page's TRIGGER BUTTONS line: 1 = LB and LT the trigger): a
+    // saved 1 is carried into padBind once, when the file is read (tc3_quick_menu.cpp), and it is saved as 0.
     std::atomic<int> padSwapSides{0};
     std::atomic<int> padAim{0};           // the controller's stick: 0 snap (returns to the middle), 1 free (stays where it is left)
     // The Wii Remote's aim calibration (the REMOTE page's CALIBRATE AIM): when wiiCalOn is 1 the picture position is
     // u = c0 + c1*p + c2*q, v = c3 + c4*p + c5*q from the remote's raw pointer (p, q), in millionths.
+    // wiiCalOn / wiiCal are remote 1's, wiiCalOn2 / wiiCal2 remote 2's: each remote is calibrated by itself (the two
+    // players stand in different places; 2026-12-05, GitHub issue 12).
     std::atomic<int> wiiCalOn{0};
     std::atomic<int> wiiCal[6] = {{500000}, {2000000}, {0}, {500000}, {0}, {2000000}};
+    std::atomic<int> wiiCalOn2{0};
+    std::atomic<int> wiiCal2[6] = {{500000}, {2000000}, {0}, {500000}, {0}, {2000000}};
     std::atomic<int> padGyro{0};          // the controller's gyroscope moves the crosshair: 0 off, 1 on
     std::atomic<int> padGyroSpeed{2};     // 0..4: how far the crosshair goes for a turn of the controller
+    std::atomic<int> padGyroHold{0};      // how the controller is held for the gyroscope: 0 flat, 1 upright in the right hand (its right end up), 2 upright in the left
     std::atomic<int> padSpeed{2};         // 0..4: how fast the stick moves the crosshair, both ways of aiming
     std::atomic<int> vsync{1};            // display sync: 1 on (whole frames, no tearing), 0 off (frames go out at once: least delay, may tear in borderless)
     std::atomic<int> aspect{0};           // 0: the 4:3 picture, bars beside it; 1: stretched to fill a 16:9 window
@@ -64,7 +98,9 @@ double tc3PictureSquash();
 bool tc3QuickMenuSharp();                 // the menu is open and drawn by the renderer's overlay, over the picture
 int tc3GunconSource();                    // which device aims now: 0 mouse, 1 controller (the one touched last)
 int tc3GunconPadButtons();                // the controller's buttons held now (0 when the window is not in front)
-uint16_t tc3PadToGun(uint16_t pad, bool swapSides); // tc3_guncon.cpp: the controller's buttons as the GunCon's report bits
+uint16_t tc3PadToGun(uint16_t pad);       // tc3_guncon.cpp: the controller's buttons as the GunCon's report bits (padBind)
+uint16_t tc3WiiToGun(uint16_t wii);       // the Wii Remote's, the same way (wiiBind)
+bool tc3GunconWiiTrigger(uint16_t wii);   // those buttons pull the trigger (the Wii Remote's calibration targets)
 bool tc3GunconPadGyro();                  // the controller has a gyroscope
 bool tc3GunconPadConnected();             // a controller is there (tc3_guncon.cpp)
 bool tc3QuickMenuCalibrating();           // the Wii Remote's calibration targets are up: no crosshair

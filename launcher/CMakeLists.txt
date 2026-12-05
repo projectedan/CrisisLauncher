@@ -15,11 +15,16 @@ set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${RAYLIB_DIR}" raylib EXCLUDE_FROM_ALL)
 
-add_executable(CrisisLauncher src/main.cpp src/proc.cpp src/pad.cpp src/disc.cpp src/steam.cpp assets/launcher.rc)
+# The launcher's version: the file VERSION, also read by tools\package.ps1 for the package's name
+file(STRINGS "${CMAKE_SOURCE_DIR}/VERSION" LAUNCHER_VERSION LIMIT_COUNT 1)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/VERSION")
+
+add_executable(CrisisLauncher src/main.cpp src/proc.cpp src/pad.cpp src/disc.cpp src/steam.cpp src/save.cpp src/update.cpp assets/launcher.rc)
+target_compile_definitions(CrisisLauncher PRIVATE LAUNCHER_VERSION="${LAUNCHER_VERSION}")
 # the icon file is named inside the .rc, where the build does not look: without this a new icon was not built in
 # (2026-11-30: the exe kept the old one)
 set_source_files_properties(assets/launcher.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/assets/launcher.ico")
-target_link_libraries(CrisisLauncher PRIVATE raylib comdlg32 shell32 ole32 uuid advapi32)
+target_link_libraries(CrisisLauncher PRIVATE raylib comdlg32 shell32 ole32 uuid advapi32 winhttp bcrypt)
 if(MSVC)
   # a window program (no console), entered through main()
   target_link_options(CrisisLauncher PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
