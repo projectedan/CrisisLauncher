@@ -354,15 +354,17 @@ const VrChoice kVrChoices[] = {{2, &g_settings.vrCurve, 3, {"FLAT", "SLIGHT", "S
                                {6, &g_settings.vrGunHand, 2, {"LEFT", "RIGHT", ""}, {0, 1, 0}}};
 // The VR page's lines (the sliders are lines 0, 1 and 3), and what pointing at each says under them (the user,
 // 2026-12-05: "the Auto Cover menu option is a little vague").
-constexpr int kVrLines = 7;
-const char* const kVrNames[kVrLines] = {"SCREEN SIZE", "DISTANCE", "CURVE", "GUN ANGLE", "AUTO COVER", "DOUBLE GUN", "GUN HAND"};
+// RECENTER VIEW (the user, 2026-12-06), the last line: one box that moves the screen to straight ahead (tc3VrRecenter).
+constexpr int kVrLines = 8, kVrRecenterLine = 7;
+const char* const kVrNames[kVrLines] = {"SCREEN SIZE", "DISTANCE", "CURVE", "GUN ANGLE", "AUTO COVER", "DOUBLE GUN", "GUN HAND", "RECENTER VIEW"};
 const char* const kVrHelp[kVrLines] = {"HOW WIDE THE SCREEN IS. HOLD THE TRIGGER ON THE SLIDER AND DRAG",
                                        "HOW FAR AWAY THE SCREEN IS. HOLD THE TRIGGER ON THE SLIDER AND DRAG",
                                        "BENDS THE SCREEN ROUND YOU",
                                        "TIPS THE GUN IN YOUR HAND, UNTIL ITS BARREL POINTS AT THE CROSSHAIR",
                                        "AIM AT THE SCREEN TO STEP OUT. AIM AWAY TO TAKE COVER AND RELOAD",
                                        "YOUR OTHER HAND HOLDS A SECOND GUN, IN THE MODES THAT HAVE TWO",
-                                       "THE HAND THAT HOLDS THE GUN"};
+                                       "THE HAND THAT HOLDS THE GUN",
+                                       "PUTS THE SCREEN STRAIGHT AHEAD OF YOU. OR HOLD THE THUMBSTICK IN FOR A SECOND"};
 bool vrSlider(int line) { return line == 0 || line == 1 || line == 3; }
 // A slot's table for a device (1 the controller, 2 the Wii Remote, 3 the VR controller), and a button's name.
 std::atomic<int>(*bindTable(int device))[2] { return device == 1 ? g_settings.padBind : device == 3 ? g_settings.vrBind : g_settings.wiiBind; }
@@ -674,6 +676,8 @@ int tc3ResolutionScale(int resolution, int windowHeight) {
     }
 }
 bool tc3QuickMenuOpen() { return g_open.load(std::memory_order_relaxed); }
+std::atomic<bool> g_closeAsked{false};                       // tc3QuickMenuClose: taken up at the menu's next look
+void tc3QuickMenuClose() { g_closeAsked = true; }
 bool tc3QuickMenuCalibrating() { return g_open.load(std::memory_order_relaxed) && g_cal >= 0; }
 
 // Called once per field. Handles F1 and the mouse, and if the menu is open fills `out` with its packet.
@@ -712,6 +716,7 @@ bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>&
     const bool f1Pressed = f1 && !f1Before;
     bool shot = fire && !fireBefore;
     f1Before = f1; fireBefore = fire;
+    if (g_closeAsked.exchange(false) && g_open.load()) { g_open = false; save(); }   // the VR thumbstick held to recenter
     if (f1Pressed && g_cal >= 0) { g_cal = -1; beep(); }
     else if (f1Pressed && g_captureRow >= 0) { g_captureRow = -1; beep(); }
     else if (f1Pressed) {
@@ -953,6 +958,7 @@ bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>&
             for (const VrChoice& c : kVrChoices)
                 for (int j = 0; j < c.count && !hit; ++j)
                     if (inside(lineSegment(c.line, j, c.count), px, py)) { c.value->store(c.order[j]); hit = true; }
+            if (!hit && inside(lineSegment(kVrRecenterLine, 0, 1), px, py)) { tc3VrRecenter(); hit = true; }
         }
         for (int k = 0; k < tabCount && !hit; ++k)
             if (inside(Box{kX + 37.3 + k * kTabPitch, kY + 104.9, kTabWidth, 23.1}, px, py)) { g_page = tabs[k]; hit = true; }
@@ -1032,6 +1038,11 @@ bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>&
                 char shown[16];
                 if (i == 3) std::snprintf(shown, sizeof(shown), "%+d DEG", value - 60); else std::snprintf(shown, sizeof(shown), "%.1f M", value / 100.0);
                 text(d, 1, shown, kX + kW - 17.8, cy, 12.5, kPaper, 1);
+            }
+            if (i == kVrRecenterLine) {
+                const Box b = lineSegment(i, 0, 1);
+                outline(d, b, 0.9, kPaper, 0.55);
+                text(d, 1, "RECENTER", b.x + b.w * 0.5, cy, 12.5, kPaper, 0);
             }
             for (const VrChoice& c : kVrChoices) {
                 if (c.line != i) continue;

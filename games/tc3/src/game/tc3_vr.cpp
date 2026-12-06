@@ -262,6 +262,37 @@ bool hit(const Geo& g, const XrPosef& pose, float& u, float& v, float& t) {
     return u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f;
 }
 struct Constants { Mat mvp, world; float colour[4]; float eye[4]; };
+// RECENTER VIEW: the screen's place in the room (the LOCAL space), set from the head when asked; the start's own
+// LOCAL origin until then. Screens are drawn at it, and a hand's aim is measured against the screen in its frame.
+std::atomic<bool> g_recenterAsked{false};
+std::atomic<bool> g_steamVr{false};                              // the OpenXR runtime is SteamVR's (the screen is then drawn in the scene)
+XrQuaternionf qmul(const XrQuaternionf& a, const XrQuaternionf& b) {
+    return XrQuaternionf{a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                         a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+XrQuaternionf conj(const XrQuaternionf& q) { return XrQuaternionf{-q.x, -q.y, -q.z, q.w}; }
+XrPosef compose(const XrPosef& a, const XrPosef& b) {            // b, given in a's frame, in a's own space
+    const Vec p = turn(a.orientation, Vec{b.position.x, b.position.y, b.position.z});
+    XrPosef r; r.orientation = qmul(a.orientation, b.orientation);
+    r.position = {a.position.x + p.x, a.position.y + p.y, a.position.z + p.z};
+    return r;
+}
+XrPosef relative(const XrPosef& a, const XrPosef& b) {           // b, given in a's space, in a's frame
+    const XrQuaternionf back = conj(a.orientation);
+    const Vec p = turn(back, Vec{b.position.x - a.position.x, b.position.y - a.position.y, b.position.z - a.position.z});
+    XrPosef r; r.orientation = qmul(back, b.orientation); r.position = {p.x, p.y, p.z};
+    return r;
+}
+// The screen drawn into the eyes' pictures with the guns, instead of as a layer of its own that the headset's
+// software puts in front of or behind them (TC3_VR_SCREEN_IN_SCENE=1, 2026-12-06: under SteamVR the guns showed
+// behind the screen). A vertex: position in the screen's frame, then u and v.
+const char* const kScreenShader = R"(
+cbuffer C : register(b0) { row_major float4x4 mvp; };
+Texture2D picture : register(t0); SamplerState s : register(s0);
+struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+V vs(float3 pos : POSITION, float2 uv : TEXCOORD0) { V o; o.p = mul(mvp, float4(pos, 1)); o.uv = uv; return o; }
+float4 ps(V i) : SV_Target { return float4(picture.Sample(s, i.uv).rgb, 1); }
+)";
 struct Eye { XrSwapchain chain = XR_NULL_HANDLE; std::vector<ID3D11RenderTargetView*> targets; ID3D11DepthStencilView* depth = nullptr; int w = 0, h = 0; };
 
 // ---- the headset's thread ------------------------------------------------------------------------------------------
@@ -274,6 +305,10 @@ void headset() {
     rci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL; rci.poseInReferenceSpace.orientation.w = 1.0f;
     XrSpace local = XR_NULL_HANDLE;
     if (!ok(X.xrCreateReferenceSpace(session, &rci, &local), "reference space")) return;
+    rci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;      // the head, for RECENTER VIEW
+    XrSpace head = XR_NULL_HANDLE;
+    if (!ok(X.xrCreateReferenceSpace(session, &rci, &head), "the head's space")) return;
+    XrPosef screenAt{}; screenAt.orientation.w = 1.0f;          // the screen's place in LOCAL (RECENTER VIEW)
 
     // the screen: a swapchain of the shared texture's size (the same bytes, read as sRGB, as a monitor would)
     uint32_t formatCount = 0; X.xrEnumerateSwapchainFormats(session, 0, &formatCount, nullptr);
@@ -381,6 +416,33 @@ float4 ps(B i) : SV_Target { return float4(lerp(before.Sample(s, i.uv).rgb, newe
     D3D11_RASTERIZER_DESC rs{}; rs.FillMode = D3D11_FILL_SOLID; rs.CullMode = D3D11_CULL_NONE; rs.DepthClipEnable = TRUE;
     ID3D11RasterizerState* raster = nullptr; g_device->CreateRasterizerState(&rs, &raster);
     if (!vertexShader || !pixelShader || !layout || !vertices || !constants || !raster) { say("FAILED: the gun's drawing set-up"); return; }
+    // the screen in the eyes' pictures (TC3_VR_SCREEN_IN_SCENE=1): a copy of the screen's image to read, a shader, and
+    // room for three parts of up to 48 slices each
+    // (under SteamVR always: there the screen's own layer covered the guns; the user tried this way there, "Both work")
+    const bool inSceneWanted = g_steamVr.load() || [] { const char* e = std::getenv("TC3_VR_SCREEN_IN_SCENE"); return e && e[0] == '1'; }();
+    ID3D11Texture2D* sceneTexture = nullptr; ID3D11ShaderResourceView* sceneView = nullptr; ID3D11Buffer* sceneVertices = nullptr;
+    ID3D11VertexShader* sceneVs = nullptr; ID3D11PixelShader* scenePs = nullptr; ID3D11InputLayout* sceneLayout = nullptr; ID3D11SamplerState* sceneSampler = nullptr;
+    constexpr int kSlices = 48, kSceneVertices = 3 * kSlices * 6;
+    bool inScene = false;
+    if (inSceneWanted) {
+        D3D11_TEXTURE2D_DESC td{}; td.Width = g_width; td.Height = g_height; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        td.SampleDesc.Count = 1; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{}; sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1;
+        D3D11_BUFFER_DESC bd{}; bd.ByteWidth = kSceneVertices * 20; bd.Usage = D3D11_USAGE_DYNAMIC; bd.BindFlags = D3D11_BIND_VERTEX_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        D3D11_SAMPLER_DESC smp{}; smp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR; smp.AddressU = smp.AddressV = smp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; smp.MaxLOD = D3D11_FLOAT32_MAX;
+        ID3DBlob *v = nullptr, *p = nullptr, *e = nullptr;
+        const D3D11_INPUT_ELEMENT_DESC sceneElements[] = {{"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                                                          {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0}};
+        inScene = SUCCEEDED(g_device->CreateTexture2D(&td, nullptr, &sceneTexture)) && SUCCEEDED(g_device->CreateShaderResourceView(sceneTexture, &sd, &sceneView)) &&
+                  SUCCEEDED(g_device->CreateBuffer(&bd, nullptr, &sceneVertices)) && SUCCEEDED(g_device->CreateSamplerState(&smp, &sceneSampler)) &&
+                  SUCCEEDED(D3DCompile(kScreenShader, std::strlen(kScreenShader), "screen", nullptr, nullptr, "vs", "vs_5_0", 0, 0, &v, &e)) &&
+                  SUCCEEDED(D3DCompile(kScreenShader, std::strlen(kScreenShader), "screen", nullptr, nullptr, "ps", "ps_5_0", 0, 0, &p, &e)) &&
+                  SUCCEEDED(g_device->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &sceneVs)) &&
+                  SUCCEEDED(g_device->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, &scenePs)) &&
+                  SUCCEEDED(g_device->CreateInputLayout(sceneElements, 2, v->GetBufferPointer(), v->GetBufferSize(), &sceneLayout));
+        say(inScene ? "the screen is drawn into the eyes' pictures with the guns (TC3_VR_SCREEN_IN_SCENE)" : "FAILED: the screen in the eyes' pictures: it stays a layer of its own");
+    }
+    struct ScenePart { Geo g; float f0 = 0, f1 = 1; };
     // The arcade gun (GUN MODEL: ARCADE): "Namco Arcade Gun" by Martoscar, CC BY 4.0 (see the folder's CREDITS.txt),
     // as the mesh file E:\Download\CrisisVR\tools\glb_to_mesh.py makes from it: "TC3G", the counts, each part's first
     // index and count (the soft surfaces, the hard surfaces, the screws, the lens), then position and normal for each
@@ -536,6 +598,28 @@ float4 ps(B i) : SV_Target { return float4(lerp(before.Sample(s, i.uv).rgb, newe
             XrActionStateBoolean b{XR_TYPE_ACTION_STATE_BOOLEAN}; X.xrGetActionStateBoolean(session, &get, &b);
             if (b.isActive && b.currentState) buttons[gunHand] |= kTc3VrMenuButton;
         }
+        // RECENTER VIEW: asked for by the Quick Menu, or the thumbstick held in for a second (its press opened the
+        // Quick Menu, which is closed again). The screen goes to straight ahead of the head, level, at its height.
+        {
+            static auto clickSince = std::chrono::steady_clock::time_point{};
+            static bool clickHeld = false, clickUsed = false;
+            const bool click = ((buttons[0] | buttons[1]) & kTc3VrClick) != 0;
+            const auto clockNow = std::chrono::steady_clock::now();
+            if (click && !clickHeld) { clickSince = clockNow; clickUsed = false; }
+            clickHeld = click;
+            if (click && !clickUsed && clockNow - clickSince >= std::chrono::seconds(1)) { clickUsed = true; g_recenterAsked = true; tc3QuickMenuClose(); }
+        }
+        if (g_recenterAsked.exchange(false)) {
+            XrSpaceLocation h{XR_TYPE_SPACE_LOCATION};
+            if (XR_SUCCEEDED(X.xrLocateSpace(head, local, frame.predictedDisplayTime, &h)) &&
+                (h.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) && (h.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+                const Vec f = turn(h.pose.orientation, Vec{0, 0, -1});
+                const float yaw = std::atan2(-f.x, -f.z);         // a turn about the upright axis that faces -z along f
+                screenAt.orientation = XrQuaternionf{0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f)};
+                screenAt.position = h.pose.position;
+                say("recentred: the screen faces %.0f degrees, its middle at %.2f m height", yaw * 57.29578f, h.pose.position.y);
+            } else say("recenter asked for, but the headset's place is not known now");
+        }
         // where each hand's gun points: its aim pose, tipped by GUN ANGLE, against the screen
         const float tip = (std::clamp(settings.vrGunTilt.load(std::memory_order_relaxed), 0, 90) - 60) * 3.14159265f / 180.0f;
         XrPosef handPose[2]; bool handTracked[2] = {}; float reach[2] = {12.0f, 12.0f};      // reach: how far each aim line runs
@@ -552,7 +636,7 @@ float4 ps(B i) : SV_Target { return float4(lerp(before.Sample(s, i.uv).rgb, newe
             guns2[h].buttons = buttons[h];
             if (!handTracked[h]) continue;
             float u = 0, v = 0, t = 0;
-            if (hit(aimed, at.pose, u, v, t)) { reach[h] = t; guns2[h].on = true; guns2[h].u = u; guns2[h].v = v; }
+            if (hit(aimed, relative(screenAt, at.pose), u, v, t)) { reach[h] = t; guns2[h].on = true; guns2[h].u = u; guns2[h].v = v; }
         }
         {
             std::lock_guard<std::mutex> lock(g_gunMutex);
@@ -572,24 +656,28 @@ float4 ps(B i) : SV_Target { return float4(lerp(before.Sample(s, i.uv).rgb, newe
         const XrCompositionLayerBaseHeader* layers[4] = {};
         uint32_t layerCount = 0;
         int parts = 0;
+        ScenePart sceneParts[3];
         // one part of the picture, from v0 to v1 of its height, on the screen `g`
         const auto part = [&](const Geo& g, float v0, float v1) {
             const int y0 = std::clamp(static_cast<int>(std::lround(v0 * g_height)), 0, g_height), y1 = std::clamp(static_cast<int>(std::lround(v1 * g_height)), 0, g_height);
             if (y1 - y0 < 2 || parts >= 3) return;
             const float f0 = static_cast<float>(y0) / g_height, f1 = static_cast<float>(y1) / g_height;
+            if (inScene) { sceneParts[parts++] = ScenePart{g, f0, f1}; return; }
             const float high = g.height * (f1 - f0), y = g.height * (0.5f - (f0 + f1) * 0.5f);
             XrSwapchainSubImage image{}; image.swapchain = screen; image.imageRect.offset = {0, y0}; image.imageRect.extent = {g_width, y1 - y0};
             if (g.curve == 0) {
                 XrCompositionLayerQuad& q = quads[parts];
                 q.space = local; q.eyeVisibility = XR_EYE_VISIBILITY_BOTH; q.subImage = image;
-                q.pose.orientation.w = 1.0f; q.pose.position = {0.0f, y, -g.distance};
+                XrPosef at{}; at.orientation.w = 1.0f; at.position = {0.0f, y, -g.distance};
+                q.pose = compose(screenAt, at);
                 q.size = {g.width, high};
                 layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&q);
             } else {
                 XrCompositionLayerCylinderKHR& c = bends[parts];
                 const float radius = g.radius();
                 c.space = local; c.eyeVisibility = XR_EYE_VISIBILITY_BOTH; c.subImage = image;
-                c.pose.orientation.w = 1.0f; c.pose.position = {0.0f, y, -g.distance + radius};
+                XrPosef at{}; at.orientation.w = 1.0f; at.position = {0.0f, y, -g.distance + radius};
+                c.pose = compose(screenAt, at);
                 c.radius = radius; c.centralAngle = g.width / radius; c.aspectRatio = g.width / high;
                 layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&c);
             }
@@ -626,6 +714,7 @@ float4 ps(B i) : SV_Target { return float4(lerp(before.Sample(s, i.uv).rgb, newe
                     keptCount = 0; keptTwo = false;
                     g_context->CopyResource(images[index].texture, g_shared);
                 }
+                if (inScene) g_context->CopyResource(sceneTexture, images[index].texture);
                 XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
                 X.xrReleaseSwapchainImage(screen, &release);
                 if (held && holdBottom > holdTop) { part(live, 0.0f, holdTop); part(live, holdBottom, 1.0f); part(frozen, holdTop, holdBottom); }
@@ -634,6 +723,32 @@ float4 ps(B i) : SV_Target { return float4(lerp(before.Sample(s, i.uv).rgb, newe
             XrViewLocateInfo vli{XR_TYPE_VIEW_LOCATE_INFO}; vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
             vli.displayTime = frame.predictedDisplayTime; vli.space = local;
             XrViewState viewState{XR_TYPE_VIEW_STATE}; XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}}; uint32_t viewCount = 0;
+            int sceneCount = 0;                                  // the screen's corners, in its own frame, for both eyes
+            if (inScene && parts > 0) {
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (SUCCEEDED(g_context->Map(sceneVertices, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                    float* out = static_cast<float*>(mapped.pData);
+                    const auto put = [&](float x, float y, float z, float u, float v) { *out++ = x; *out++ = y; *out++ = z; *out++ = u; *out++ = v; ++sceneCount; };
+                    for (int k = 0; k < parts; ++k) {
+                        const ScenePart& sp = sceneParts[k];
+                        const float top = sp.g.height * (0.5f - sp.f0), bottom = sp.g.height * (0.5f - sp.f1);
+                        const int slices = sp.g.curve == 0 ? 1 : kSlices;
+                        const float r = sp.g.curve == 0 ? 0.0f : sp.g.radius(), cz = -sp.g.distance + r, angle = sp.g.curve == 0 ? 0.0f : sp.g.width / r;
+                        const auto at = [&](int i, float& x, float& z) {
+                            const float s = static_cast<float>(i) / slices;
+                            if (sp.g.curve == 0) { x = (s - 0.5f) * sp.g.width; z = -sp.g.distance; }
+                            else { const float a = (s - 0.5f) * angle; x = r * std::sin(a); z = cz - r * std::cos(a); }
+                        };
+                        for (int i = 0; i < slices; ++i) {
+                            float xa, za, xb, zb; at(i, xa, za); at(i + 1, xb, zb);
+                            const float ua = static_cast<float>(i) / slices, ub = static_cast<float>(i + 1) / slices;
+                            put(xa, top, za, ua, sp.f0); put(xa, bottom, za, ua, sp.f1); put(xb, top, zb, ub, sp.f0);
+                            put(xb, top, zb, ub, sp.f0); put(xa, bottom, za, ua, sp.f1); put(xb, bottom, zb, ub, sp.f1);
+                        }
+                    }
+                    g_context->Unmap(sceneVertices, 0);
+                }
+            }
             bool drawn = XR_SUCCEEDED(X.xrLocateViews(session, &vli, &viewState, 2, &viewCount, views)) && viewCount == 2 &&
                          (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) && (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT);
             for (int e = 0; e < 2 && drawn; ++e) {
@@ -646,6 +761,19 @@ float4 ps(B i) : SV_Target { return float4(lerp(before.Sample(s, i.uv).rgb, newe
                 g_context->OMSetRenderTargets(1, &eye.targets[at], eye.depth);
                 const D3D11_VIEWPORT port{0, 0, static_cast<float>(eye.w), static_cast<float>(eye.h), 0, 1};
                 g_context->RSSetViewports(1, &port); g_context->RSSetState(raster);
+                if (sceneCount > 0) {
+                    const Mat sceneMvp = mul(mul(projection(views[e].fov, 0.03f, 60.0f), inverseRigid(fromPose(views[e].pose))), fromPose(screenAt));
+                    Constants c{}; c.mvp = sceneMvp;
+                    g_context->UpdateSubresource(constants, 0, nullptr, &c, 0, 0);
+                    const UINT sceneStride = 20, sceneOffset = 0;
+                    g_context->IASetInputLayout(sceneLayout); g_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    g_context->IASetVertexBuffers(0, 1, &sceneVertices, &sceneStride, &sceneOffset);
+                    g_context->VSSetShader(sceneVs, nullptr, 0); g_context->PSSetShader(scenePs, nullptr, 0);
+                    g_context->VSSetConstantBuffers(0, 1, &constants);
+                    g_context->PSSetShaderResources(0, 1, &sceneView); g_context->PSSetSamplers(0, 1, &sceneSampler);
+                    g_context->Draw(static_cast<UINT>(sceneCount), 0);
+                    ID3D11ShaderResourceView* nothing = nullptr; g_context->PSSetShaderResources(0, 1, &nothing);
+                }
                 g_context->IASetInputLayout(layout); g_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 const UINT stride = 24, offset = 0;
                 g_context->IASetVertexBuffers(0, 1, &vertices, &stride, &offset);
@@ -757,6 +885,7 @@ bool findHeadset() {
         FAILED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION, &g_device, nullptr, &g_context))) { say("FAILED: Direct3D 11 on the headset's graphics card"); return false; }
     char card[160] = ""; WideCharToMultiByte(CP_UTF8, 0, description.Description, -1, card, sizeof(card), nullptr, nullptr);
     say("runtime %s, headset %s, graphics card %s", props.runtimeName, sp.systemName, card);
+    g_steamVr = std::strstr(props.runtimeName, "SteamVR") != nullptr;
     // the renderer must draw on the same card for the texture to be shared: it chooses by name (the bridge's
     // RRV_PCSX2_GS_ADAPTER; left alone if the launcher already set one)
     if (!std::getenv("RRV_PCSX2_GS_ADAPTER")) { SetEnvironmentVariableA("RRV_PCSX2_GS_ADAPTER", card); _putenv_s("RRV_PCSX2_GS_ADAPTER", card); }
@@ -779,6 +908,7 @@ bool testGun(Tc3VrGun& gun) {
     return true;
 }
 }
+void tc3VrRecenter() { g_recenterAsked = true; }
 bool tc3VrActive() {
     Tc3VrGun gun;
     if (testGun(gun)) return true;

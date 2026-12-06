@@ -105,5 +105,6 @@ bool tc3GunconPadGyro();                  // the controller has a gyroscope
 bool tc3GunconPadConnected();             // a controller is there (tc3_guncon.cpp)
 bool tc3QuickMenuCalibrating();           // the Wii Remote's calibration targets are up: no crosshair
 bool tc3QuickMenuOpen();                  // the gun reports nothing to the game while the menu is open
+void tc3QuickMenuClose();                 // closes it at its next look (the VR thumbstick held to recenter)
 bool tc3MenuShotHaze();                   // the game's own file (src/game/*_menu_accent.cpp): the Display page shows SHOT HAZE
 bool tc3MenuTwoGuns();                    // the same file: the second seat is one player's second gun, not a second player

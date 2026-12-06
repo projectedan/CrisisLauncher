@@ -31,3 +31,6 @@ int tc3VrRate();
 // strip of the picture stays where it was in the room and the gun is aimed against the screen as it was, so the
 // knob stays under the aim while the screen itself changes behind it. `held` false: back to one screen.
 void tc3VrHold(bool held, double top, double bottom);
+// RECENTER VIEW (the Quick Menu's VR tab, or the thumbstick held in for a second): the screen moves to straight ahead
+// of where the player looks now, at their eyes' height. Taken up by the headset's next frame.
+void tc3VrRecenter();

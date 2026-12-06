@@ -95,6 +95,8 @@ if /i "%~1"=="testsave" set DL=%DL%,TC3_SAVES=%HERE%..\saves_test
 rem vr (test, 2026-12-03): the picture on a virtual screen in a headset (OpenXR; src\game\tc3_vr.cpp). Needs
 rem openxr_loader.dll beside the exe (copied by hand from E:\Download\Porting\tools\downloads\openxr\sdk\x64\bin).
 if /i "%~1"=="vr" set DL=%DL%,TC3_VR=1
+rem vrscene: in VR, the screen drawn into the eyes' pictures with the guns (a test: under SteamVR the guns showed behind it)
+if /i "%~1"=="vrscene" set DL=%DL%,TC3_VR_SCREEN_IN_SCENE=1
 rem rt0 (test, 2026-11-26): "texture inside render target" off, as before 2026-11-26 (now 2, PCSX2's value for this
 rem game: the bosses' textures), for a comparison.
 if /i "%~1"=="rt0" set DL=%DL%,RRV_PCSX2_GS_METAL_TEXTURE_INSIDE_RT=0

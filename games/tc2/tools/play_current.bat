@@ -96,6 +96,8 @@ if /i "%~1"=="testsave" set DL=%DL%,TC3_SAVES=%HERE%..\saves_test
 rem vr (test, 2026-12-03): the picture on a virtual screen in a headset (OpenXR; src\game\tc3_vr.cpp). Needs
 rem openxr_loader.dll beside the exe (copied by hand from E:\Download\Porting\tools\downloads\openxr\sdk\x64\bin).
 if /i "%~1"=="vr" set DL=%DL%,TC3_VR=1
+rem vrscene: in VR, the screen drawn into the eyes' pictures with the guns (a test: under SteamVR the guns showed behind it)
+if /i "%~1"=="vrscene" set DL=%DL%,TC3_VR_SCREEN_IN_SCENE=1
 rem Renderer settings against PCSX2's for this game (test, 2026-11-26; E:\Download\Porting\tools\gamedb_check.py
 rem SLUS-20219 <log> lists them). One word each, for a comparison.
 rem   preload0     textures preloaded in pieces, as before 2026-11-26 (now whole: PCSX2's default 2; with 0 Crisis
