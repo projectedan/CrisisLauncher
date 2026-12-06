@@ -40,22 +40,27 @@ If a game closes again within a few seconds of **Play**, the launcher says so in
 - **Controller:** RB or RT fires, X or Y is the action button, Start and Back are Start and Select.
 - **Wii Remote:** B fires, A is the action button, Plus and Minus are Start and Select.
 - **Quick Menu:** F1, Back + Start on a controller, or Home on a Wii Remote. Changes are saved. Its tabs:
-  - **Display:** window or whole screen, resolution, picture shape, V-Sync.
+  - **Display:** window or whole screen, resolution, V-Sync, and the picture: **4:3** as the console showed it, or
+    **Fill**, the same picture stretched to the window's shape (16:9, ultrawide, any screen).
   - **Players** (Guns in the games with a second gun for one player): who plays with what. A second player or gun
     joins by pressing Start on another device.
   - **Controls:** how a device aims. A controller's stick and gyroscope; a Wii Remote's connection and aim
     calibration.
   - **Rebind:** every button above can be changed, for the keyboard and mouse, the controller and the Wii Remote,
     the Quick Menu's own button included (F1 always opens it as well). Each action takes two buttons. Shoot a slot,
-    then press the button for it; shoot a waiting slot again to empty it.
+    then press the button for it; shoot a waiting slot again to empty it. **Gun 1 / Gun 2** (Player 1 / Player 2)
+    at its top: each has its own buttons, so two light guns that send different keys can each be set up. Gun 2 starts
+    as a copy of gun 1.
   - **Crosshair:** size, style, trail, colours.
 - A first start opens on the whole screen at your screen's resolution; the Quick Menu's Display tab changes it.
 
 ### Two light guns or two mice (Windows)
 
 Two devices that both appear to Windows as mice (two light guns, or two ordinary mice) can play as two players. With
-both plugged in and moved once, the Players tab offers **Mouse 1** and **Mouse 2**; each then has its own crosshair
-and its own buttons. One player alone uses the Windows pointer as before. This is not available on Linux, where
+both plugged in and moved once, the Players tab lists each by the name the device gives itself (up to eight); each
+chosen one then has its own crosshair and its own buttons. **Apply** remembers which device plays as which player,
+and at the next start each takes its seat as soon as the game can see it. One player alone uses the Windows pointer
+as before, unless a device of its own was chosen. This is not available on Linux, where
 every mouse reaches the game as one device. It was built and tried with two ordinary mice; a light gun that reports
 positions is expected to work but had not been tried when this was written.
 

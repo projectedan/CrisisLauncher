@@ -16,6 +16,8 @@ struct Tc3RawMouse {
     double lastSeconds = 0;         // when the last one came, in seconds since the reader started
     char name[160] = {};            // the device's path (it carries the USB vendor and product numbers)
     uint64_t container = 0;         // the physical device it is part of (Windows's container ID, folded), 0 if unknown or built in
+    char product[48] = {};          // its own name, as it gives it to Windows (upper case, for the Quick Menu); a stand-in if none
+    uint32_t key = 0;               // which physical device it is, from its path: the same at the next start in the same USB port
 };
 // Starts the reader (a thread of its own with a window that only receives messages); safe to call again.
 void tc3RawMouseStart();

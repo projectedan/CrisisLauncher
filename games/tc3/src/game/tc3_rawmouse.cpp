@@ -17,6 +17,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <cfgmgr32.h>
+#include <hidsdi.h>
 #include <initguid.h>
 #include <devpkey.h>
 #include "tc3_rawmouse.h"
@@ -30,6 +31,7 @@
 #include <thread>
 #include <vector>
 #pragma comment(lib, "cfgmgr32.lib")
+#pragma comment(lib, "hid.lib")
 
 namespace {
 struct Keyboard {
@@ -78,6 +80,75 @@ void nameOf(HANDLE device, char* name, size_t size) {
         std::snprintf(name, size, "%s", device ? "(no name)" : "(no device: injected input)");
 }
 
+// A mouse's own name (the product string it gives Windows) and its key: which physical device it is, from its path
+// (2026-12-06, GitHub issue 7: the Quick Menu names each gun, and the seats are saved by device, not by the order in
+// which they were first heard from). Opens the device without reading from it; never under g_mutex.
+// A name as the Quick Menu shows it: upper case, plain ASCII, single spaces, at most 30 letters.
+void tidy(const wchar_t* from, char* product, size_t size) {
+    size_t used = 0; bool space = false;
+    for (const wchar_t* w = from; *w && used + 1 < size && used < 30; ++w) {
+        wchar_t c = *w;
+        if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - 32);
+        if (c == L' ' || c == L'\t' || c == L'_') { space = used > 0; continue; }
+        if (c < 32 || c > 126) continue;                          // the menu's letters are plain ASCII
+        if (space && used + 2 < size) product[used++] = ' ';
+        space = false;
+        product[used++] = static_cast<char>(c);
+    }
+    product[used] = 0;
+}
+// Windows's own stand-in names, which say nothing about the device
+bool generic(const char* name) {
+    return !name[0] || std::strstr(name, "HID") || !std::strcmp(name, "USB INPUT DEVICE") || !std::strcmp(name, "USB COMPOSITE DEVICE") ||
+           std::strstr(name, "MOUSE DEVICE") || std::strstr(name, "COMPLIANT");
+}
+void describe(HANDLE device, const char* path, char* product, size_t size, uint32_t& key) {
+    uint32_t h = 2166136261u;
+    for (const char* p = path; *p; ++p) { const char c = *p >= 'A' && *p <= 'Z' ? static_cast<char>(*p + 32) : *p; h ^= static_cast<unsigned char>(c); h *= 16777619u; }
+    key = h % 99999989u + 1u;                                    // (kept in the settings file, which holds numbers below 10^8)
+    product[0] = 0;
+    wchar_t wpath[512] = {};
+    UINT n = 511;
+    if (device && GetRawInputDeviceInfoW(device, RIDI_DEVICENAME, wpath, &n) != static_cast<UINT>(-1)) {
+        if (wpath[0] == L'\\' && wpath[1] == L'?' && wpath[2] == L'?' && wpath[3] == L'\\') wpath[1] = L'\\';
+        // the name the USB device reports for itself, from the mouse part up to its parents (the first that is not
+        // one of Windows's stand-ins)
+        wchar_t instance[512] = {};
+        ULONG bytes = sizeof(instance);
+        DEVPROPTYPE type = 0;
+        DEVINST node = 0;
+        if (CM_Get_Device_Interface_PropertyW(wpath, &DEVPKEY_Device_InstanceId, &type, reinterpret_cast<PBYTE>(instance), &bytes, 0) == CR_SUCCESS &&
+            CM_Locate_DevNodeW(&node, instance, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
+            for (int up = 0; up < 4 && generic(product); ++up) {
+                wchar_t told[128] = {};
+                bytes = sizeof(told) - sizeof(wchar_t);
+                if (CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_BusReportedDeviceDesc, &type, reinterpret_cast<PBYTE>(told), &bytes, 0) == CR_SUCCESS && type == DEVPROP_TYPE_STRING)
+                    tidy(told, product, size);
+                if (generic(product)) product[0] = 0;
+                DEVINST parent = 0;
+                if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS) break;
+                node = parent;
+            }
+        }
+        // else the HID product string
+        if (!product[0]) {
+            const HANDLE file = CreateFileW(wpath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (file != INVALID_HANDLE_VALUE) {
+                wchar_t name[128] = {};
+                if (HidD_GetProductString(file, name, sizeof(name) - sizeof(wchar_t))) { tidy(name, product, size); if (generic(product)) product[0] = 0; }
+                CloseHandle(file);
+            }
+        }
+    }
+    if (!product[0]) {                                           // no name of its own: its maker's and product's numbers
+        const char* v = std::strstr(path, "VID_"); if (!v) v = std::strstr(path, "vid_");
+        const char* pid = std::strstr(path, "PID_"); if (!pid) pid = std::strstr(path, "pid_");
+        if (v && pid) std::snprintf(product, size, "MOUSE %.4s %.4s", v + 4, pid + 4);
+        else std::snprintf(product, size, "%s", device ? "MOUSE" : "INJECTED INPUT");
+        for (char* c = product; *c; ++c) if (*c >= 'a' && *c <= 'z') *c = static_cast<char>(*c - 32);
+    }
+}
+
 void reportMouse(const RAWINPUT& in) {
     const RAWMOUSE& m = in.data.mouse;
     const uint64_t id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(in.header.hDevice));
@@ -86,8 +157,10 @@ void reportMouse(const RAWINPUT& in) {
         std::lock_guard<std::mutex> lock(g_mutex);
         for (const Tc3RawMouse& one : g_mice) if (one.id == id) known = true;
     }
-    char where[64] = {};
+    char where[64] = {}, path[160] = {}, product[48] = {};
+    uint32_t key = 0;
     const uint64_t container = known ? 0 : containerOf(in.header.hDevice, where, sizeof(where));
+    if (!known) { nameOf(in.header.hDevice, path, sizeof(path)); describe(in.header.hDevice, path, product, sizeof(product), key); }
     char line[400] = {};
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -99,9 +172,11 @@ void reportMouse(const RAWINPUT& in) {
             mouse = &g_mice.back();
             mouse->id = id;
             mouse->container = container;
-            nameOf(in.header.hDevice, mouse->name, sizeof(mouse->name));
+            std::memcpy(mouse->name, path, sizeof(mouse->name));
+            std::memcpy(mouse->product, product, sizeof(mouse->product)); mouse->key = key;
             mouse->absolute = (m.usFlags & MOUSE_MOVE_ABSOLUTE) != 0;
-            std::snprintf(line, sizeof(line), "[rawmouse] device %zu heard from: %s, %s, device %s\n", g_mice.size(), mouse->absolute ? "reports positions (a light gun or tablet)" : "reports movements", mouse->name, where);
+            std::snprintf(line, sizeof(line), "[rawmouse] device %zu heard from: %s, %s (key %u), %s, device %s\n", g_mice.size(), mouse->product, mouse->absolute ? "reports positions (a light gun or tablet)" : "reports movements",
+                          mouse->key, mouse->name, where);
         }
         if (m.usFlags & MOUSE_MOVE_ABSOLUTE) {
             mouse->absolute = true; mouse->desktop = (m.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;

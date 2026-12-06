@@ -45,7 +45,7 @@
 // Which device aims: the one touched last (for the remote: a button, or its pointer moving). A stick pushed or a pad button pressed hands the aim to the controller;
 // the mouse moved or clicked hands it back. Buttons of both always work.
 //   TC3_AIM_LOG=1         test: the aim (source, u, v) ten times a second on stderr, and whether each seat has W (Up)
-//   TC3_SEATS_TEST=a:b    test: devices a and b (0..5, kDevice) in the two seats, as the PLAYERS page would set them
+//   TC3_SEATS_TEST=a:b    test: devices a and b (seat device numbers) in the two seats, as the PLAYERS page's APPLY would
 //
 // Calibration: with a gun connected the game opens on its calibration screen (FUN_001258d0). Unless
 // TC3_GUNCON_AUTOCAL=0, it is answered here: when the game waits for the calibration shot (state [gp-0x74F8] = 3,
@@ -143,11 +143,12 @@ uint16_t tableToGun(std::atomic<int> table[][2], uint16_t raw, uint16_t asB, uin
     return gun;
 }
 // The Quick Menu's button or buttons are down.
-bool padMenuHeld(uint16_t pad) {
+bool padMenuHeld(uint16_t pad, int gun = 0) {
     Tc3Settings& s = tc3Settings();
-    return (pad & boundTo(s.padBind, kBindMenu)) != 0 || (chordIn(s.padBind, kBindMenu) && (pad & kPadBack) != 0 && (pad & kPadStart) != 0);
+    std::atomic<int>(*table)[2] = tc3PadOf(s, gun);
+    return (pad & boundTo(table, kBindMenu)) != 0 || (chordIn(table, kBindMenu) && (pad & kPadBack) != 0 && (pad & kPadStart) != 0);
 }
-bool wiiMenuHeld(uint16_t wii) { return (wii & boundTo(tc3Settings().wiiBind, kBindMenu)) != 0; }
+bool wiiMenuHeld(uint16_t wii, int gun = 0) { return (wii & boundTo(tc3WiiOf(tc3Settings(), gun), kBindMenu)) != 0; }
 }
 
 namespace {
@@ -176,13 +177,13 @@ bool mouseAim(double& u, double& v) {
 // in the middle when the mouse takes a seat (or has not been asked for half a second) and moves a pixel a count,
 // without Windows's pointer speed and acceleration, which belong to the one shared pointer.
 bool rawAim(HWND window, const RECT& shown, int index, const Tc3RawMouse& mouse, double& u, double& v) {
-    static double x[2] = {}, y[2] = {};
-    static int64_t dx[2] = {}, dy[2] = {};
+    static double x[kTc3Mice] = {}, y[kTc3Mice] = {};
+    static int64_t dx[kTc3Mice] = {}, dy[kTc3Mice] = {};
     static auto asked = std::chrono::steady_clock::time_point{};
-    static std::chrono::steady_clock::time_point last[2] = {asked, asked};
+    static std::chrono::steady_clock::time_point last[kTc3Mice] = {asked};
     // (TC3_RAWMOUSE_TEST=1, test: with no window in front, as in a background run, a window of 640 x 480 is supposed)
     static const bool test = [] { const char* e = std::getenv("TC3_RAWMOUSE_TEST"); return e && e[0] == '1'; }();
-    if (index < 0 || index > 1 || (!window && !test)) return false;
+    if (index < 0 || index >= kTc3Mice || (!window && !test)) return false;
     RECT supposed{0, 0, 640, 480};
     const RECT& client = window ? shown : supposed;
     const auto now = std::chrono::steady_clock::now();
@@ -206,7 +207,10 @@ bool rawAim(HWND window, const RECT& shown, int index, const Tc3RawMouse& mouse,
 std::atomic<bool> g_padConnected{false}, g_padGyro{false};
 std::atomic<unsigned> g_vrButtons{0};                          // the headset's gun hand's buttons (kTc3Vr...), 0 without one
 std::atomic<int> g_vrGun{0};                                   // those as the gun's report bits, by the VR controller's table
-std::atomic<bool> g_twoMice{false};                           // two real mice have been heard from, each by itself
+// the mouse-like devices as the seats know them (device kTc3MouseFirst + k), for the GUNS / PLAYERS page
+std::mutex g_miceMutex;
+Tc3MouseName g_miceNames[kTc3Mice];
+int g_miceCount = 0;
 
 // Diagnostic (from Time Crisis 3, 83cc400; here 2026-11-24, the user: the gyro aim at times goes "swimmy" and loses
 // its precision, "as if the gyro is inferring its aim from fewer samples", and needs R3 to re-centre almost
@@ -235,7 +239,8 @@ std::string aimTraceClock() {
 // keysFrom: the keys are only those from that physical device's keyboard (a gun's own, tc3RawKeyFrom); keysNotFrom:
 // all keys but those held only on that device's keyboard (the other seat's gun). 0: no such limit.
 struct Aim { bool valid = false; double u = 0.5, v = 0.5; int source = 0; uint16_t pad = 0, wii = 0; bool front = false;
-             bool keys = true, keyStart = true; uint16_t add = 0; int mouseButtons = -1; uint64_t keysFrom = 0, keysNotFrom = 0; };
+             bool keys = true, keyStart = true; uint16_t add = 0; int mouseButtons = -1; uint64_t keysFrom = 0, keysNotFrom = 0;
+             int gun = 0; };                                  // whose tables: 0 gun 1, 1 gun 2 (issue 14)
 // TC3_RAWMOUSE_TEST=1: the made-up mouse is part of a made-up device whose keyboard holds W (Up) in odd seconds
 constexpr uint64_t kTestContainer = 0x7E57;
 bool testKeyHeld(int vk) {
@@ -276,6 +281,7 @@ Seats seatsNow() {
     static bool gyroBefore = false;
     static int seat1 = 0;                                    // seat 1's device while seat 2 is taken
     static int fixed1 = -1;                                  // one player: the device the PLAYERS page gave them (-1: the last used)
+    static bool restoring = true;                            // the saved seats are still to be taken (see below)
     static int joining = -1, tapFrom = -1;                   // a device holding Start for a seat; one whose Start is handed on
     static auto joinSince = at, tapUntil = at, goneSince = at;
     static bool gone = false;
@@ -321,13 +327,14 @@ Seats seatsNow() {
     static double remote2U = 0.5, remote2V = 0.5;
     bool remote2Moved = false;
     if (haveRemote2 && remote2.pointing && std::fabs(remote2.u - remote2U) + std::fabs(remote2.v - remote2V) > 0.02) { remote2Moved = true; remote2U = remote2.u; remote2V = remote2.v; }
-    const auto isMouse = [](int device) { return device == 3 || device == 4; };
+    const auto isMouse = [](int device) { return device >= kTc3MouseFirst && device < kTc3SeatDevices; };
+    const auto valid = [&](int device) { return (device >= 0 && device <= 2) || device == 5 || isMouse(device); };
 
     // what each device is doing (0 mouse and keyboard, 1 controller, 2 Wii Remote)
     const auto keyDown = [window](int action) {
         if (!window) return false;
         Tc3Settings& settings = tc3Settings();
-        const int a = settings.bind[action][0].load(), b = settings.bind[action][1].load();
+        const int a = settings.bind2[action][0].load(), b = settings.bind2[action][1].load();   // (a joining device: gun 2's keys)
         return (a > 0 && down(a)) || (b > 0 && down(b));
     };
     // The mouse takes the gun from a controller or a Wii Remote only by a click made in the game window, not by moving
@@ -347,17 +354,20 @@ Seats seatsNow() {
     if (!menuNow && menuBefore && seats.second < 0 && ((beforeMenu == 1 && havePad) || (beforeMenu == 2 && haveRemote) || (beforeMenu == 5 && haveRemote2))) aim.source = beforeMenu;
     menuBefore = menuNow;
     const bool otherPlays = !menuNow && ((aim.source == 1 && havePad) || (aim.source == 2 && haveRemote) || (aim.source == 5 && haveRemote2));
-    // Each mouse by itself: the first two real ones heard from (not injected input) are MOUSE 1 and MOUSE 2, devices
-    // 3 and 4. They neither take the gun by being used nor join with a Start: the GUNS / PLAYERS page gives them a seat.
-    Tc3RawMouse mice[2]{};
+    // Each mouse by itself: every real one heard from (not injected input), in that order, is a device of its own from
+    // kTc3MouseFirst, shown by its own name (2026-12-06, GitHub issue 7; before, only the first two, MOUSE 1 and MOUSE
+    // 2). They neither take the gun by being used nor join with a Start: the GUNS / PLAYERS page, or the seats it
+    // saved, give them a seat.
+    Tc3RawMouse mice[kTc3Mice]{};
     int mouseCount = 0;
     {
-        Tc3RawMouse all[8];
-        const int n = tc3RawMice(all, 8);
+        Tc3RawMouse all[16];
+        const int n = tc3RawMice(all, 16);
         // TC3_RAWMOUSE_TEST=1 (test): injected input counts as a mouse, so a script can be one, and another is made up
         // (and then only injected input and the made-up one: real mice, which the user may be moving, are left out)
         static const bool injected = [] { const char* e = std::getenv("TC3_RAWMOUSE_TEST"); return e && e[0] == '1'; }();
-        for (int i = 0; i < n && mouseCount < 2; ++i) if (injected ? all[i].id == 0 : all[i].id != 0) mice[mouseCount++] = all[i];
+        for (int i = 0; i < n && mouseCount < kTc3Mice; ++i) if (injected ? all[i].id == 0 : all[i].id != 0) mice[mouseCount++] = all[i];
+        if (injected && mouseCount > 0) { std::snprintf(mice[0].product, sizeof(mice[0].product), "TEST INJECTED MOUSE"); mice[0].key = 1; }
         if (injected && mouseCount < 2) {                      // and a made-up mouse that circles 200 pixels out, its left button down every other second
             static const auto first = now;
             const double t = std::chrono::duration<double>(now - first).count();
@@ -365,39 +375,82 @@ Seats seatsNow() {
             made.id = 0xFFFF; made.dx = std::llround(200.0 * std::cos(t * 2.0)); made.dy = std::llround(200.0 * std::sin(t * 2.0));
             made.buttons = (static_cast<int>(t) & 1) ? 1u : 0u;
             made.container = kTestContainer;
+            std::snprintf(made.product, sizeof(made.product), "TEST MADE-UP GUN"); made.key = 2;
         }
     }
-    const bool haveMice = mouseCount == 2;
-    g_twoMice.store(haveMice, std::memory_order_relaxed);
-    bool active[6] = {otherPlays ? freshClick : window && (mouseMoved || mouseClick), front && havePad && (push > 0.25 || pad.buttons != 0),
+    {                                                            // for the GUNS / PLAYERS page (tc3GunconMice)
+        std::lock_guard<std::mutex> lock(g_miceMutex);
+        g_miceCount = mouseCount;
+        for (int k = 0; k < mouseCount; ++k) { std::snprintf(g_miceNames[k].name, sizeof(g_miceNames[k].name), "%s", mice[k].product); g_miceNames[k].key = static_cast<int>(mice[k].key); }
+    }
+    bool active[kTc3SeatDevices] = {otherPlays ? freshClick : window && (mouseMoved || mouseClick), front && havePad && (push > 0.25 || pad.buttons != 0),
                       front && haveRemote && (remote.buttons != 0 || remoteMoved), false, false, front && haveRemote2 && (remote2.buttons != 0 || remote2Moved)};
     // (each device's Start is whatever its table gives Start; the controller's Back + Start pair is not a Start)
-    const bool start[6] = {keyDown(kBindStart), front && havePad && (tc3PadToGun(pad.buttons) & kStart) != 0,
-                           front && haveRemote && (tc3WiiToGun(remote.buttons) & kStart) != 0, false, false,
-                           front && haveRemote2 && (tc3WiiToGun(remote2.buttons) & kStart) != 0};
-    const bool have[6] = {true, havePad, haveRemote, haveMice, haveMice, haveRemote2};
-    static const char* const kDevice[6] = {"mouse and keyboard", "controller", "Wii Remote", "first mouse", "second mouse", "second Wii Remote"};
+    // (each device's Start as gun 2's tables have it: a device that presses Start to join becomes gun 2; 2026-12-06)
+    const bool start[kTc3SeatDevices] = {keyDown(kBindStart), front && havePad && (tc3PadToGun(pad.buttons, 1) & kStart) != 0,
+                           front && haveRemote && (tc3WiiToGun(remote.buttons, 1) & kStart) != 0, false, false,
+                           front && haveRemote2 && (tc3WiiToGun(remote2.buttons, 1) & kStart) != 0};
+    bool have[kTc3SeatDevices] = {true, havePad, haveRemote, false, false, haveRemote2};
+    for (int k = 0; k < mouseCount; ++k) have[kTc3MouseFirst + k] = true;
+    // each device's name for the log
+    const auto deviceName = [&](int d) {
+        static const char* const kDevice[6] = {"mouse and keyboard", "controller", "Wii Remote", "?", "?", "second Wii Remote"};
+        if (isMouse(d)) return std::string("mouse-like device ") + (d - kTc3MouseFirst < mouseCount ? mice[d - kTc3MouseFirst].product : "?");
+        return std::string(d >= 0 && d < 6 ? kDevice[d] : "?");
+    };
     uint16_t padButtons = (havePad && front) ? pad.buttons : 0, wiiButtons = (haveRemote && front) ? remote.buttons : 0;
     uint16_t wiiButtons2 = (haveRemote2 && front) ? remote2.buttons : 0;
     bool keyStart = true;
     aim.add = 0; aim.keysFrom = 0; aim.keysNotFrom = 0;
     // TC3_SEATS_TEST=<one>:<two> (test): those devices in the seats, as the PLAYERS page's APPLY would, once both are there
     static const int testSeats = [] { const char* e = std::getenv("TC3_SEATS_TEST"); int a = -1, b = -1;
-                                      return e && std::sscanf(e, "%d:%d", &a, &b) == 2 && a >= 0 && a <= 5 && b >= 0 && b <= 5 ? a * 16 + b : -1; }();
+                                      return e && std::sscanf(e, "%d:%d", &a, &b) == 2 && a >= 0 && a < kTc3SeatDevices && b >= 0 && b < kTc3SeatDevices ? a * 64 + b : -1; }();
     static bool testSeatsSet = false;
-    if (testSeats >= 0 && !testSeatsSet && have[testSeats >> 4] && have[testSeats & 15]) {
-        testSeatsSet = true; g_seatWantOne = testSeats >> 4; g_seatWantTwo = testSeats & 15; g_seatAsked = true;
+    if (testSeats >= 0 && !testSeatsSet && have[testSeats >> 6] && have[testSeats & 63]) {
+        testSeatsSet = true; g_seatWantOne = testSeats >> 6; g_seatWantTwo = testSeats & 63; g_seatAsked = true;
+    }
+    // The seats the page's APPLY saved, taken again at each start (2026-12-06, GitHub issue 7): each device as soon as it
+    // is there, a mouse by itself found by its key (which physical device), not by its number. Until the second is
+    // there, the first plays alone. Ends once both are seated, or when the seats are set or a second player joins.
+    Tc3Settings& saved = tc3Settings();
+    const auto savedDevice = [&](int coded, int key) {          // the device number now; -1 when none is saved or it is not here
+        const int d = coded - 1;
+        if (d < 0) return -1;
+        if (isMouse(d)) { for (int k = 0; k < mouseCount; ++k) if (static_cast<int>(mice[k].key) == key) return kTc3MouseFirst + k; return -1; }
+        return valid(d) && have[d] ? d : -1;
+    };
+    if (restoring && (g_seatAsked.load() || seats.second >= 0 || saved.seatOne.load() <= 0)) restoring = false;
+    if (restoring) {
+        const int one = savedDevice(saved.seatOne.load(), saved.seatOneKey.load()), two = savedDevice(saved.seatTwo.load(), saved.seatTwoKey.load());
+        const bool wantTwo = saved.seatTwo.load() > 0;
+        if (one >= 0 && wantTwo && two >= 0 && one != two) {
+            seat1 = one; seats.second = two; fixed1 = -1; joining = -1; tapFrom = -1; gone = false; restoring = false;
+            std::fprintf(stderr, "[seats] as saved: player 1 the %s, player 2 the %s\n", deviceName(one).c_str(), deviceName(two).c_str());
+            std::fflush(stderr);
+        } else if (one >= 0 && fixed1 != one) {
+            fixed1 = one;
+            if (!wantTwo) restoring = false;
+            std::fprintf(stderr, "[seats] as saved: player 1 the %s%s\n", deviceName(one).c_str(), wantTwo ? ", alone until player 2's device is there" : "");
+            std::fflush(stderr);
+        }
     }
     if (g_seatAsked.exchange(false)) {                         // the PLAYERS page's APPLY
         const int one = g_seatWantOne.load(), two = g_seatWantTwo.load();
-        if (two >= 0 && two <= 5 && one >= 0 && one <= 5 && one != two && have[one] && have[two]) {
+        // kept for the next start: the device number + 1, and for a mouse by itself which physical device it is
+        const auto keep = [&](std::atomic<int>& coded, std::atomic<int>& key, int d) {
+            coded = d >= 0 ? d + 1 : 0;
+            key = isMouse(d) && d - kTc3MouseFirst < mouseCount ? static_cast<int>(mice[d - kTc3MouseFirst].key) : 0;
+        };
+        if (two >= 0 && valid(two) && one >= 0 && valid(one) && one != two && have[one] && have[two]) {
             seat1 = one; seats.second = two; fixed1 = -1; joining = -1; tapFrom = -1; gone = false;
-            std::fprintf(stderr, "[seats] set in the Quick Menu: player 1 the %s, player 2 the %s\n", kDevice[one], kDevice[two]);
+            keep(saved.seatOne, saved.seatOneKey, one); keep(saved.seatTwo, saved.seatTwoKey, two);
+            std::fprintf(stderr, "[seats] set in the Quick Menu: player 1 the %s, player 2 the %s (saved)\n", deviceName(one).c_str(), deviceName(two).c_str());
         } else if (two < 0) {
             if (seats.second >= 0) std::fprintf(stderr, "[seats] player 2 left (the Quick Menu): one player again\n");
             seats.second = -1; joining = -1; tapFrom = -1;
-            fixed1 = one >= 0 && !isMouse(one) && one <= 5 && have[one] ? one : -1;
-            std::fprintf(stderr, "[seats] player 1: %s\n", fixed1 >= 0 ? kDevice[fixed1] : "the device used last");
+            fixed1 = one >= 0 && valid(one) && have[one] ? one : -1;
+            keep(saved.seatOne, saved.seatOneKey, fixed1); keep(saved.seatTwo, saved.seatTwoKey, -1);
+            std::fprintf(stderr, "[seats] player 1: %s (saved)\n", fixed1 >= 0 ? deviceName(fixed1).c_str() : "the device used last");
         }
         std::fflush(stderr);
     }
@@ -412,13 +465,13 @@ Seats seatsNow() {
                 if (device != aim.source && start[device]) { joining = device; joinSince = now; break; }
         if (joining >= 0) {
             active[joining] = false;                           // it does not take the first player's gun meanwhile
-            if (joining == 1) padButtons &= static_cast<uint16_t>(~boundTo(tc3Settings().padBind, kBindStart));
-            else if (joining == 2) wiiButtons &= static_cast<uint16_t>(~boundTo(tc3Settings().wiiBind, kBindStart));
-            else if (joining == 5) wiiButtons2 &= static_cast<uint16_t>(~boundTo(tc3Settings().wiiBind, kBindStart));
+            if (joining == 1) padButtons &= static_cast<uint16_t>(~boundTo(tc3Settings().padBind2, kBindStart));
+            else if (joining == 2) wiiButtons &= static_cast<uint16_t>(~boundTo(tc3Settings().wiiBind2, kBindStart));
+            else if (joining == 5) wiiButtons2 &= static_cast<uint16_t>(~boundTo(tc3Settings().wiiBind2, kBindStart));
             else keyStart = false;
             if (std::chrono::duration<double>(now - joinSince).count() >= kJoinHoldSeconds) {
                 seat1 = aim.source; seats.second = joining; joining = -1; gone = false;
-                std::fprintf(stderr, "[seats] player 2 joined with the %s; player 1 keeps the %s\n", kDevice[seats.second], kDevice[seat1]);
+                std::fprintf(stderr, "[seats] player 2 joined with the %s; player 1 keeps the %s\n", deviceName(seats.second).c_str(), deviceName(seat1).c_str());
                 std::fflush(stderr);
             }
         }
@@ -427,8 +480,7 @@ Seats seatsNow() {
         }
     }
     if (seats.second < 0) {
-        if (isMouse(aim.source)) aim.source = 0;               // a mouse by itself plays only beside another player
-        aim.mouseButtons = -1;
+        if (isMouse(aim.source) && aim.source != fixed1) aim.source = 0;   // a mouse by itself plays alone only when chosen (a gun)
         if (fixed1 >= 0 && !have[fixed1]) fixed1 = -1;          // that device is gone: the last used again
         if (fixed1 >= 0) aim.source = fixed1;
         else if (active[1]) aim.source = 1;
@@ -437,12 +489,14 @@ Seats seatsNow() {
         else if (active[0]) aim.source = 0;
         if ((aim.source == 1 && !havePad) || (aim.source == 2 && !haveRemote) || (aim.source == 5 && !haveRemote2)) aim.source = 0;
         aim.pad = padButtons; aim.wii = wiiButtons | wiiButtons2; aim.keys = true; aim.keyStart = keyStart;
+        // a mouse by itself: its own buttons, and no other mouse's
+        aim.mouseButtons = isMouse(aim.source) ? static_cast<int>(mice[aim.source - kTc3MouseFirst].buttons) : -1;
     } else {
         const bool missing = !have[seat1] || !have[seats.second];
         if (!missing) gone = false;
         else if (!gone) { gone = true; goneSince = now; }
         else if (now - goneSince >= std::chrono::seconds(3)) {
-            std::fprintf(stderr, "[seats] the %s is gone: one player again\n", kDevice[have[seat1] ? seats.second : seat1]);
+            std::fprintf(stderr, "[seats] the %s is gone: one player again\n", deviceName(have[seat1] ? seats.second : seat1).c_str());
             std::fflush(stderr);
             if (have[seats.second] && !have[seat1]) aim.source = seats.second;   // the one left plays on
             seats.second = -1; gone = false; fixed1 = -1;
@@ -454,15 +508,16 @@ Seats seatsNow() {
         aim.source = seat1;
         aim.pad = seat1 == 1 ? padButtons : 0; aim.wii = seat1 == 2 ? wiiButtons : seat1 == 5 ? wiiButtons2 : 0; aim.keys = !keysToTwo; aim.keyStart = true;
         aim2 = Aim{};
+        aim2.gun = 1;
         aim2.source = seats.second; aim2.front = front;
         aim2.pad = seats.second == 1 ? padButtons : 0; aim2.wii = seats.second == 2 ? wiiButtons : seats.second == 5 ? wiiButtons2 : 0; aim2.keys = keysToTwo;
         // a seat with a mouse of its own has that mouse's buttons, and then no other seat has any mouse's
         const bool own = isMouse(seat1) || isMouse(seats.second);
-        aim.mouseButtons = isMouse(seat1) ? static_cast<int>(mice[seat1 - 3].buttons) : own ? -2 : -1;
-        aim2.mouseButtons = isMouse(seats.second) ? static_cast<int>(mice[seats.second - 3].buttons) : own ? -2 : -1;
+        aim.mouseButtons = isMouse(seat1) ? static_cast<int>(mice[seat1 - kTc3MouseFirst].buttons) : own ? -2 : -1;
+        aim2.mouseButtons = isMouse(seats.second) ? static_cast<int>(mice[seats.second - kTc3MouseFirst].buttons) : own ? -2 : -1;
         // A gun that is a mouse and a keyboard in one device (a GUN4IR: Start and the pedal are keys) keeps its keys
         // on its own seat, and the seat with the keyboard does not get them (2026-12-05, GitHub issue 7).
-        const uint64_t gun1 = isMouse(seat1) ? mice[seat1 - 3].container : 0, gun2 = isMouse(seats.second) ? mice[seats.second - 3].container : 0;
+        const uint64_t gun1 = isMouse(seat1) ? mice[seat1 - kTc3MouseFirst].container : 0, gun2 = isMouse(seats.second) ? mice[seats.second - kTc3MouseFirst].container : 0;
         if (gun1 && !aim.keys) { aim.keys = true; aim.keysFrom = gun1; }
         if (gun2 && !aim2.keys) { aim2.keys = true; aim2.keysFrom = gun2; }
         if (!aim.keysFrom) aim.keysNotFrom = gun2;
@@ -530,7 +585,7 @@ Seats seatsNow() {
         } else if (a.source == 5) {
             a.u = remote2.u; a.v = remote2.v;
             a.valid = front && remote2.pointing && a.u >= 0.0 && a.u < 1.0 && a.v >= 0.0 && a.v < 1.0;
-        } else if (isMouse(a.source)) a.valid = rawAim(window, client, a.source - 3, mice[a.source - 3], a.u, a.v);
+        } else if (isMouse(a.source)) a.valid = rawAim(window, client, a.source - kTc3MouseFirst, mice[a.source - kTc3MouseFirst], a.u, a.v);
         else a.valid = mouseAim(a.u, a.v);
     };
     place(aim);
@@ -549,7 +604,7 @@ Seats seatsNow() {
     {
         static bool holding = false;
         static auto heldAt = now;
-        const bool want = window != nullptr && two && (isMouse(seat1) || isMouse(seats.second));
+        const bool want = window != nullptr && (isMouse(aim.source) || (two && isMouse(seats.second)));
         if (want && (!holding || now - heldAt >= std::chrono::milliseconds(250))) {
             POINT middle{client.right / 2, client.bottom / 2};
             if (ClientToScreen(window, &middle)) {
@@ -700,8 +755,8 @@ Seats seatsNow() {
         static auto logged = std::chrono::steady_clock::time_point{};
         if (now - logged >= std::chrono::milliseconds(100)) {
             logged = now;
-            std::fprintf(stderr, "[aim] %s u %.3f v %.3f %s pad %04x wii %04x mouse buttons %d W %d\n", kDevice[aim.source], aim.u, aim.v, aim.valid ? "on" : "off", aim.pad, aim.wii, aim.mouseButtons, seatKey(aim, 'W') ? 1 : 0);
-            if (two) std::fprintf(stderr, "[aim] player 2: %s u %.3f v %.3f %s wii %04x mouse buttons %d W %d\n", kDevice[aim2.source], aim2.u, aim2.v, aim2.valid ? "on" : "off", aim2.wii, aim2.mouseButtons, seatKey(aim2, 'W') ? 1 : 0);
+            std::fprintf(stderr, "[aim] %s u %.3f v %.3f %s pad %04x wii %04x mouse buttons %d W %d\n", deviceName(aim.source).c_str(), aim.u, aim.v, aim.valid ? "on" : "off", aim.pad, aim.wii, aim.mouseButtons, seatKey(aim, 'W') ? 1 : 0);
+            if (two) std::fprintf(stderr, "[aim] player 2: %s u %.3f v %.3f %s wii %04x mouse buttons %d W %d\n", deviceName(aim2.source).c_str(), aim2.u, aim2.v, aim2.valid ? "on" : "off", aim2.wii, aim2.mouseButtons, seatKey(aim2, 'W') ? 1 : 0);
         }
     }
     return seats;
@@ -721,33 +776,42 @@ bool tc3GunconAim(double& u, double& v) {
 bool tc3GunconPadGyro() { aimNow(); return g_padGyro.load(std::memory_order_relaxed); }
 bool tc3GunconPadConnected() { aimNow(); return g_padConnected.load(std::memory_order_relaxed); }
 int tc3GunconSource() { const int source = aimNow().source; return source == 5 ? 2 : source >= 3 ? 0 : source; }   // (a mouse by itself is a mouse, remote 2 a remote)
-bool tc3GunconTwoMice() { aimNow(); return g_twoMice.load(std::memory_order_relaxed); }   // for the GUNS / PLAYERS page
+int tc3GunconMice(Tc3MouseName* out, int max) {           // for the GUNS / PLAYERS page
+    aimNow();
+    std::lock_guard<std::mutex> lock(g_miceMutex);
+    const int n = std::min(max, g_miceCount);
+    for (int k = 0; k < n; ++k) out[k] = g_miceNames[k];
+    return n;
+}
 bool tc3GunconAutoCalibratingNow() { return g_autoCalibrating.load(std::memory_order_relaxed); }   // the boot calibration is being answered
 int tc3GunconPadButtons() { return aimNow().pad; }
 // The controller's buttons as the gun's report bits, by its table (see the top of the file). A button in no slot:
 // A and B are the gun's B, the shoulder buttons and triggers the gun's C, as in the fixed layout before the table.
-uint16_t tc3PadToGun(uint16_t pad) {
+uint16_t tc3PadToGun(uint16_t pad, int gun) {
     Tc3Settings& s = tc3Settings();
     // while Back + Start is the Quick Menu, Start is held back while Back is down, so that the pair does not pause
-    if (chordIn(s.padBind, kBindMenu) && (pad & kPadBack)) pad &= static_cast<uint16_t>(~kPadStart);
-    return tableToGun(s.padBind, pad, kPadA | kPadB, kPadLB | kPadLT | kPadRB | kPadRT);
+    std::atomic<int>(*table)[2] = tc3PadOf(s, gun);
+    if (chordIn(table, kBindMenu) && (pad & kPadBack)) pad &= static_cast<uint16_t>(~kPadStart);
+    return tableToGun(table, pad, kPadA | kPadB, kPadLB | kPadLT | kPadRB | kPadRT);
 }
 // The Wii Remote's, the same way. In no slot: 1 is the gun's B and 2 the gun's C.
-uint16_t tc3WiiToGun(uint16_t wii) { return tableToGun(tc3Settings().wiiBind, wii, kWiiOne, kWiiTwo); }
-bool tc3GunconWiiTrigger(uint16_t wii) { return (tc3WiiToGun(wii) & kTrigger) != 0; }
+uint16_t tc3WiiToGun(uint16_t wii, int gun) { return tableToGun(tc3WiiOf(tc3Settings(), gun), wii, kWiiOne, kWiiTwo); }
+bool tc3GunconWiiTrigger(uint16_t wii, int gun) { return (tc3WiiToGun(wii, gun) & kTrigger) != 0; }
 // In the Quick Menu a controller or a Wii Remote shoots with its trigger, and with its A unless that opens the menu.
 bool tc3GunconPadFire() {
     const Seats seats = seatsNow();
-    const uint16_t pad = seats.one.pad | seats.two.pad, wii = seats.one.wii | seats.two.wii;   // either player's
     Tc3Settings& s = tc3Settings();
     if (g_vrGun.load(std::memory_order_relaxed) & kTrigger) return true;               // the headset's gun hand shoots the menu too
-    return (tc3PadToGun(pad) & kTrigger) != 0 || (pad & kPadA & static_cast<uint16_t>(~boundTo(s.padBind, kBindMenu))) != 0 ||
-           (tc3WiiToGun(wii) & kTrigger) != 0 || (wii & kWiiA & static_cast<uint16_t>(~boundTo(s.wiiBind, kBindMenu))) != 0;
+    const auto fires = [&](uint16_t pad, uint16_t wii, int gun) {                   // either player's, each by their own gun's tables
+        return (tc3PadToGun(pad, gun) & kTrigger) != 0 || (pad & kPadA & static_cast<uint16_t>(~boundTo(tc3PadOf(s, gun), kBindMenu))) != 0 ||
+               (tc3WiiToGun(wii, gun) & kTrigger) != 0 || (wii & kWiiA & static_cast<uint16_t>(~boundTo(tc3WiiOf(s, gun), kBindMenu))) != 0;
+    };
+    return fires(seats.one.pad, seats.one.wii, 0) || fires(seats.two.pad, seats.two.wii, 1);
 }
 bool tc3GunconPadMenu() {
     const Seats seats = seatsNow();
-    const uint16_t pad = seats.one.pad | seats.two.pad, wii = seats.one.wii | seats.two.wii;
-    return padMenuHeld(pad) || wiiMenuHeld(wii) || (g_vrButtons.load(std::memory_order_relaxed) & boundTo(tc3Settings().vrBind, kBindMenu)) != 0;
+    return padMenuHeld(seats.one.pad, 0) || padMenuHeld(seats.two.pad, 1) || wiiMenuHeld(seats.one.wii, 0) || wiiMenuHeld(seats.two.wii, 1) ||
+           (g_vrButtons.load(std::memory_order_relaxed) & boundTo(tc3Settings().vrBind, kBindMenu)) != 0;
 }
 
 double tc3PictureSquash() {
@@ -802,10 +866,11 @@ bool seatReport(const Aim& aim, uint8_t report[6], int gun = 0) {
         if (bit >= 0 && aim.mouseButtons != -1) return aim.mouseButtons >= 0 && ((aim.mouseButtons >> bit) & 1) != 0;
         return seatKey(aim, vk);
     };
-    const auto held = [window, &bound](int action) {
+    const auto held = [window, &bound, &aim](int action) {
         if (!window) return false;
         Tc3Settings& settings = tc3Settings();
-        return bound(settings.bind[action][0].load()) || bound(settings.bind[action][1].load());
+        std::atomic<int>(*keys)[2] = tc3KeysOf(settings, aim.gun);                  // the seat's own gun's keys (issue 14)
+        return bound(keys[action][0].load()) || bound(keys[action][1].load());
     };
     if (held(kBindTrigger)) pressed |= kTrigger;
     if (held(kBindAction)) pressed |= kA;
@@ -816,8 +881,8 @@ bool seatReport(const Aim& aim, uint8_t report[6], int gun = 0) {
     if (aim.keyStart && held(kBindStart)) pressed |= kStart;
     if (held(kBindSelect)) pressed |= kSelect;
     // the controller and the Wii Remote, each by its table
-    pressed |= tc3PadToGun(aim.pad);
-    pressed |= tc3WiiToGun(aim.wii);
+    pressed |= tc3PadToGun(aim.pad, aim.gun);
+    pressed |= tc3WiiToGun(aim.wii, aim.gun);
 
     int x = 0, y = 0;
     double u = aim.u, v = aim.v;
@@ -827,6 +892,10 @@ bool seatReport(const Aim& aim, uint8_t report[6], int gun = 0) {
         y = static_cast<int>(std::lround((v * 240.0 - 120.0) * 0.975 + kCentreY));
     }
     put(report, pressed, x, y);
+    // TC3_AIM_LOG=1 (test): each seat's buttons as sent, when they change
+    static const bool log = [] { const char* e = std::getenv("TC3_AIM_LOG"); return e && e[0] == '1'; }();
+    static uint16_t said[2] = {0xFFFF, 0xFFFF};
+    if (log && said[aim.gun & 1] != pressed) { said[aim.gun & 1] = pressed; std::fprintf(stderr, "[gun] seat %d buttons %04x\n", (aim.gun & 1) + 1, pressed); }
     return true;
 }
 }
@@ -970,7 +1039,7 @@ bool tc3GunconReport(PS2Runtime* runtime, uint8_t report[6]) {
 }
 
 // The Quick Menu's PLAYERS page: each player's device (0 the mouse and keyboard, 1 the controller, 2 the Wii Remote,
-// 3 and 4 the first and second mouse each by itself;
+// 5 the second Wii Remote, from kTc3MouseFirst each mouse-like device by itself;
 // -1 for player 1 = whichever was used last, for player 2 = nobody), and setting them (player 2 to -1 = leaves).
 void tc3SeatsGet(int& one, int& two) {
     seatsNow();

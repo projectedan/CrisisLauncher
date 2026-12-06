@@ -70,7 +70,15 @@ struct Tc3Settings {
     // players stand in different places; 2026-12-05, GitHub issue 12).
     std::atomic<int> wiiCalOn{0};
     std::atomic<int> wiiCal[6] = {{500000}, {2000000}, {0}, {500000}, {0}, {2000000}};
+    // The seats the GUNS / PLAYERS page's APPLY last set (2026-12-06, GitHub issue 7), taken again at each start:
+    // each seat's device number + 1 (0: none saved; player 1 none = the device used last), and for a mouse by itself
+    // the key of which physical device it was (Tc3RawMouse::key; device numbers of mice change from start to start).
+    std::atomic<int> seatOne{0}, seatTwo{0}, seatOneKey{0}, seatTwoKey{0};
     std::atomic<int> wiiCalOn2{0};
+    // Gun 2's (player 2's) own tables (2026-12-06, GitHub issue 14: two GUN4IRs send different keys). The tables above
+    // are gun 1's. The VR controller's stays one (one headset, one player's hands). Filled from gun 1's when the
+    // settings file has none of them (tc3_quick_menu.cpp, load).
+    std::atomic<int> bind2[kTc3Binds][2]{}, padBind2[kTc3PadBinds][2]{}, wiiBind2[kTc3PadBinds][2]{};
     std::atomic<int> wiiCal2[6] = {{500000}, {2000000}, {0}, {500000}, {0}, {2000000}};
     std::atomic<int> padGyro{0};          // the controller's gyroscope moves the crosshair: 0 off, 1 on
     std::atomic<int> padGyroSpeed{2};     // 0..4: how far the crosshair goes for a turn of the controller
@@ -98,13 +106,22 @@ double tc3PictureSquash();
 bool tc3QuickMenuSharp();                 // the menu is open and drawn by the renderer's overlay, over the picture
 int tc3GunconSource();                    // which device aims now: 0 mouse, 1 controller (the one touched last)
 int tc3GunconPadButtons();                // the controller's buttons held now (0 when the window is not in front)
-uint16_t tc3PadToGun(uint16_t pad);       // tc3_guncon.cpp: the controller's buttons as the GunCon's report bits (padBind)
-uint16_t tc3WiiToGun(uint16_t wii);       // the Wii Remote's, the same way (wiiBind)
-bool tc3GunconWiiTrigger(uint16_t wii);   // those buttons pull the trigger (the Wii Remote's calibration targets)
+uint16_t tc3PadToGun(uint16_t pad, int gun = 0);   // tc3_guncon.cpp: the controller's buttons as the GunCon's report bits (gun 0 padBind, 1 padBind2)
+uint16_t tc3WiiToGun(uint16_t wii, int gun = 0);   // the Wii Remote's, the same way (wiiBind, wiiBind2)
+bool tc3GunconWiiTrigger(uint16_t wii, int gun = 0);   // those buttons pull that gun's trigger (the Wii Remote's calibration targets)
+// A gun's own tables (0 gun 1, 1 gun 2): its keys and mouse buttons, its controller's, its Wii Remote's
+inline std::atomic<int> (*tc3KeysOf(Tc3Settings& s, int gun))[2] { return gun ? s.bind2 : s.bind; }
+inline std::atomic<int> (*tc3PadOf(Tc3Settings& s, int gun))[2] { return gun ? s.padBind2 : s.padBind; }
+inline std::atomic<int> (*tc3WiiOf(Tc3Settings& s, int gun))[2] { return gun ? s.wiiBind2 : s.wiiBind; }
 bool tc3GunconPadGyro();                  // the controller has a gyroscope
 bool tc3GunconPadConnected();             // a controller is there (tc3_guncon.cpp)
 bool tc3QuickMenuCalibrating();           // the Wii Remote's calibration targets are up: no crosshair
 bool tc3QuickMenuOpen();                  // the gun reports nothing to the game while the menu is open
 void tc3QuickMenuClose();                 // closes it at its next look (the VR thumbstick held to recenter)
+// The seats' devices (tc3_guncon.cpp, the GUNS / PLAYERS page): 0 the mouse and keyboard, 1 the controller, 2 the Wii
+// Remote, 5 the second Wii Remote, and from kTc3MouseFirst each mouse-like device by itself, in the order heard from.
+constexpr int kTc3MouseFirst = 8, kTc3Mice = 8, kTc3SeatDevices = kTc3MouseFirst + kTc3Mice;
+struct Tc3MouseName { char name[48]; int key; };
+int tc3GunconMice(Tc3MouseName* out, int max);   // the mouse-like devices heard so far, by their device numbers' order
 bool tc3MenuShotHaze();                   // the game's own file (src/game/*_menu_accent.cpp): the Display page shows SHOT HAZE
 bool tc3MenuTwoGuns();                    // the same file: the second seat is one player's second gun, not a second player

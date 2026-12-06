@@ -56,9 +56,11 @@ namespace
 
     rrv_spu2 *g_spu = nullptr;
     std::mutex g_lock;                   // every core call but pull_output and get_stats
-    uint64_t g_chipEnd = 0;              // core time at the end of the last audio callback
+    uint64_t g_chipEnd = 0;              // the core's own position after the last audio callback
+    uint64_t g_outEnd = 0;               // core time at the end of all the sound handed to the output (issue 11)
     uint64_t g_lastStamp = 0;            // newest time given to the core
-    uint64_t g_span = 1024u * kCyclesPerFrame; // length of the last callback
+    uint64_t g_span = 1024u * kCyclesPerFrame; // how far ahead of g_outEnd a command may be stamped: one callback group
+    uint64_t g_group = 0, g_lastGroup = 0;     // frames in the callbacks that came together now, and in the last group
     Clock::time_point g_callbackHost = Clock::now();
     bool g_callbackSeen = false;
 
@@ -77,7 +79,7 @@ namespace
         uint64_t ahead = static_cast<uint64_t>(std::max(0.0, us) * kCyclesPerMicrosecond);
         if (g_callbackSeen && us < 200000.0)
             ahead = std::min<uint64_t>(ahead, g_span - 1u);
-        g_lastStamp = std::max(g_chipEnd + ahead, g_lastStamp);
+        g_lastStamp = std::max(g_outEnd + ahead, g_lastStamp);
         return g_lastStamp;
     }
 
@@ -205,11 +207,27 @@ namespace
             return;
         {
             std::lock_guard<std::mutex> lock(g_lock);
-            const uint64_t t = std::max(g_chipEnd + static_cast<uint64_t>(frames) * kCyclesPerFrame, g_lastStamp);
+            // Callbacks within 1 ms of each other are one group (a device at another rate than 48 kHz: raylib asks
+            // for its converted pieces at once, 256 and 224 frames together at 96 kHz, then nothing for 10 ms).
+            // Commands are stamped from the end of what has been handed out, up to one whole group ahead; the core
+            // may run past that end by a stamp, and the sound it made ahead waits in the ring for the next piece.
+            // (GitHub issue 11, 2026-12-06: with the last piece taken as the whole, a 96 kHz output had the game's
+            // commands in the rest of each 10 ms held to one sample, and streamed voice lines cut out.)
+            const Clock::time_point hostNow = Clock::now();
+            const bool together = g_callbackSeen && std::chrono::duration<double, std::milli>(hostNow - g_callbackHost).count() < 1.0;
+            if (together)
+                g_group += frames;
+            else
+            {
+                g_lastGroup = g_group;
+                g_group = frames;
+                g_callbackHost = hostNow;
+            }
+            g_outEnd += static_cast<uint64_t>(frames) * kCyclesPerFrame;
+            const uint64_t t = std::max(g_outEnd, g_lastStamp);
             pumpLocked(t);
             g_chipEnd = g_lastStamp = t;
-            g_span = static_cast<uint64_t>(frames) * kCyclesPerFrame;
-            g_callbackHost = Clock::now();
+            g_span = std::max(g_group, g_lastGroup) * kCyclesPerFrame;
             g_callbackSeen = true;
         }
         scratch.resize(static_cast<size_t>(frames) * 2u);
@@ -223,7 +241,8 @@ namespace
             const uint64_t produced = stats.frames_mixed - stats.overrun_frames;
             uint64_t fill = produced > taken ? produced - taken : 0u;
             worstFill = std::max(worstFill, fill);
-            while (fill > static_cast<uint64_t>(frames) + 64u)
+            const uint64_t hold = std::max<uint64_t>(frames, std::max(g_group, g_lastGroup));   // one whole group may wait
+            while (fill > hold + 64u)
             {
                 const size_t drop = static_cast<size_t>(std::min<uint64_t>(fill - frames, frames));
                 const size_t got = api.pullOutput(g_spu, scratch.data(), drop);

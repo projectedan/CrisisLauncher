@@ -42,7 +42,6 @@ bool tc3GunconPadFire();                                    // the controller's 
 bool tc3GunconPadMenu();                                    // the controller's Back + Start
 void tc3SeatsGet(int& one, int& two);                       // each player's device now (the PLAYERS page)
 void tc3SeatsSet(int one, int two);
-bool tc3GunconTwoMice();                                    // two mice have been heard from, each by itself
 bool tc3GunconAutoCalibratingNow();                         // the gun's calibration screens are being answered
 // The calibration notice is up: TC3_NOTICE_TEST=1 holds it up all the time (test: for pictures of it).
 bool tc3GunconAutoCalibrating() {
@@ -84,12 +83,18 @@ Field g_fields[] = {{"crosshair", &g_settings.crosshair, 2}, {"trail", &g_settin
                     {"vr_size", &g_settings.vrSize, 1601}, {"vr_distance", &g_settings.vrDistance, 1601}, {"vr_curve", &g_settings.vrCurve, 3},
                     {"vr_gun_tilt", &g_settings.vrGunTilt, 91},
                     {"vr_double_gun", &g_settings.vrDoubleGun, 2}, {"vr_gun_hand", &g_settings.vrGunHand, 2},
-                    {"wii_cal_on", &g_settings.wiiCalOn, 2}, {"wii_cal_on_2", &g_settings.wiiCalOn2, 2}};
+                    {"wii_cal_on", &g_settings.wiiCalOn, 2}, {"wii_cal_on_2", &g_settings.wiiCalOn2, 2},
+                    {"seat_one", &g_settings.seatOne, kTc3SeatDevices + 1}, {"seat_two", &g_settings.seatTwo, kTc3SeatDevices + 1},
+                    {"seat_one_key", &g_settings.seatOneKey, 100000000}, {"seat_two_key", &g_settings.seatTwoKey, 100000000}};
 const char* const kBindKeys[kTc3PadBinds] = {"trigger", "action", "start", "select", "up", "down", "left", "right", "menu"};
 std::once_flag g_loaded;
 void loadOnce();
 void load() {
     bool padTable = false;                                       // the file has the controller's table
+    bool keys2 = false, pad2 = false, wii2 = false;              // the file has gun 2's own tables (issue 14)
+    // (first gun 1's defaults, so an entry the file does not have is gun 1's, not empty)
+    for (int i = 0; i < kTc3Binds; ++i) for (int j = 0; j < 2; ++j) g_settings.bind2[i][j].store(g_settings.bind[i][j].load());
+    for (int i = 0; i < kTc3PadBinds; ++i) for (int j = 0; j < 2; ++j) { g_settings.padBind2[i][j].store(g_settings.padBind[i][j].load()); g_settings.wiiBind2[i][j].store(g_settings.wiiBind[i][j].load()); }
     if (FILE* f = std::fopen(kSettingsFile, "r")) {
         char key[64]; int value;
         while (std::fscanf(f, " %63[^= ] = %d", key, &value) == 2)
@@ -101,6 +106,10 @@ void load() {
                 if (!std::strcmp(name, key) && (value == 0 || one || value == kTc3PadChord)) { g_settings.padBind[i][j].store(value); padTable = true; }
                 std::snprintf(name, sizeof(name), "wii_bind_%s_%d", kBindKeys[i], j + 1);
                 if (!std::strcmp(name, key) && (value == 0 || one)) g_settings.wiiBind[i][j].store(value);
+                std::snprintf(name, sizeof(name), "pad_bind2_%s_%d", kBindKeys[i], j + 1);
+                if (!std::strcmp(name, key) && (value == 0 || one || value == kTc3PadChord)) { g_settings.padBind2[i][j].store(value); pad2 = true; }
+                std::snprintf(name, sizeof(name), "wii_bind2_%s_%d", kBindKeys[i], j + 1);
+                if (!std::strcmp(name, key) && (value == 0 || one)) { g_settings.wiiBind2[i][j].store(value); wii2 = true; }
                 std::snprintf(name, sizeof(name), "vr_bind_%s_%d", kBindKeys[i], j + 1);
                 if (!std::strcmp(name, key) && (value == 0 || one)) g_settings.vrBind[i][j].store(value);
             }
@@ -108,6 +117,8 @@ void load() {
             for (int i = 0; i < kTc3Binds; ++i) for (int j = 0; j < 2; ++j) {
                 char name[32]; std::snprintf(name, sizeof(name), "bind_%s_%d", kBindKeys[i], j + 1);
                 if (!std::strcmp(name, key) && value >= 0 && value < 255) g_settings.bind[i][j].store(value);
+                std::snprintf(name, sizeof(name), "bind2_%s_%d", kBindKeys[i], j + 1);
+                if (!std::strcmp(name, key) && value >= 0 && value < 255) { g_settings.bind2[i][j].store(value); keys2 = true; }
                 if (i < 6 && j == 0) {
                     std::snprintf(name, sizeof(name), "wii_cal_%d", i);
                     if (!std::strcmp(name, key) && value > -100000000 && value < 100000000) g_settings.wiiCal[i].store(value);
@@ -131,6 +142,12 @@ void load() {
     // the table has had this done), and the old setting is put out.
     if (g_settings.padSwapSides.load() == 1 && !padTable) { g_settings.padBind[kBindTrigger][0].store(kPadLT); g_settings.padBind[kBindTrigger][1].store(kPadLB); }
     g_settings.padSwapSides.store(0);
+    // gun 2's own tables start as copies of gun 1's (issue 14), until the file holds them
+    for (int i = 0; i < kTc3Binds; ++i) for (int j = 0; j < 2; ++j) if (!keys2) g_settings.bind2[i][j].store(g_settings.bind[i][j].load());
+    for (int i = 0; i < kTc3PadBinds; ++i) for (int j = 0; j < 2; ++j) {
+        if (!pad2) g_settings.padBind2[i][j].store(g_settings.padBind[i][j].load());
+        if (!wii2) g_settings.wiiBind2[i][j].store(g_settings.wiiBind[i][j].load());
+    }
 }
 void save() {
     if (FILE* f = std::fopen(kSettingsFile, "w")) {
@@ -141,6 +158,9 @@ void save() {
         for (int i = 0; i < kTc3PadBinds; ++i) for (int j = 0; j < 2; ++j) std::fprintf(f, "vr_bind_%s_%d = %d\n", kBindKeys[i], j + 1, g_settings.vrBind[i][j].load());
         for (int i = 0; i < 6; ++i) std::fprintf(f, "wii_cal_%d = %d\n", i, g_settings.wiiCal[i].load());
         for (int i = 0; i < 6; ++i) std::fprintf(f, "wii_cal_2_%d = %d\n", i, g_settings.wiiCal2[i].load());
+        for (int i = 0; i < kTc3Binds; ++i) for (int j = 0; j < 2; ++j) std::fprintf(f, "bind2_%s_%d = %d\n", kBindKeys[i], j + 1, g_settings.bind2[i][j].load());
+        for (int i = 0; i < kTc3PadBinds; ++i) for (int j = 0; j < 2; ++j) std::fprintf(f, "pad_bind2_%s_%d = %d\n", kBindKeys[i], j + 1, g_settings.padBind2[i][j].load());
+        for (int i = 0; i < kTc3PadBinds; ++i) for (int j = 0; j < 2; ++j) std::fprintf(f, "wii_bind2_%s_%d = %d\n", kBindKeys[i], j + 1, g_settings.wiiBind2[i][j].load());
         std::fclose(f);
     }
 }
@@ -269,7 +289,10 @@ constexpr double kX = 75.6, kY = 28.45, kW = 488.9, kH = 391.1, kSegments = 195.
 //   newest whole frame at each refresh, and it never waits for the display); off, frames go out the moment they
 //   are ready, for the least delay, and can tear in the borderless mode. A change restarts the renderer too.
 const char* const kModes[] = {"WINDOWED", "BORDERLESS"};
-const char* const kAspects[] = {"4:3", "16:9"};
+// (FILL, not 16:9: it stretches the 4:3 picture to the window's own shape, any screen, 21:9 too; GitHub issue 15,
+// 2026-12-06. Windowed, choosing it makes the window 16:9 to start with.)
+const char* const kAspects[] = {"4:3", "FILL"};
+const char* const kAspectsVr[] = {"4:3", "16:9"};   // in a headset PICTURE is the screen's shape (the user, 2026-12-06)
 const char* const kResolutions[] = {"ORIG", "DESK", "720", "1080", "1440", "4K"};
 const int kSix[] = {0, 1, 2, 3, 4, 5};
 Row g_display[] = {{"WINDOW MODE", &g_settings.windowMode, 2, kModes, kAscending}, {"RESOLUTION", &g_settings.resolution, 6, kResolutions, kSix},
@@ -327,14 +350,22 @@ int g_page = 0;
 const char* const kBindNames[kTc3PadBinds] = {"TRIGGER", "ACTION / RELOAD", "START", "SELECT", "D-PAD UP", "D-PAD DOWN", "D-PAD LEFT", "D-PAD RIGHT", "QUICK MENU"};
 int g_captureRow = -1, g_captureSlot = 0;                    // the slot waiting for a key, or -1
 int g_captureDevice = 0;                                     // whose slot it is (as g_device)
+// REBIND's sub-tab (2026-12-06, GitHub issue 14, the user's design): whose buttons the tab shows and sets, 0 gun 1,
+// 1 gun 2; and the gun of the slot that waits
+int g_rebindGun = 0, g_captureGun = 0;
+// REBIND outside a headset: the sub-tabs, then a frame round DEVICE and the bindings; DEVICE sits this much lower
+double g_deviceShift = 0.0;
 bool g_captureArmed = false;                                 // every key has been let go since the slot was shot
 // The CONTROLS page's lines: line 0 the device, the device's own from line 1.
 double lineTop(int line) { return kY + 137.0 + line * 22.6; }
 Box lineBand(int line) { return Box{kX + 31.1, lineTop(line) - 0.6, kW - 42.7, 21.6}; }
 Box lineSegment(int line, int j, int count) { const double w = kSegments / count; return Box{kX + kW - 17.8 - kSegments + j * w, lineTop(line) + 1.6, w - 2.7, 17.4}; }
 constexpr double kDeviceArrow = 20.0;
-Box deviceArrow(int side) { return Box{kX + kW - 17.8 - (side ? kDeviceArrow + 2.7 : kSegments), lineTop(0) + 1.6, kDeviceArrow, 17.4}; }
-Box deviceValue() { return Box{kX + kW - 17.8 - kSegments + kDeviceArrow + 2.7, lineTop(0) + 1.6, kSegments - 2.0 * (kDeviceArrow + 2.7) - 2.7, 17.4}; }
+Box deviceArrow(int side) { return Box{kX + kW - 17.8 - (side ? kDeviceArrow + 2.7 : kSegments), lineTop(0) + g_deviceShift + 1.6, kDeviceArrow, 17.4}; }
+Box deviceValue() { return Box{kX + kW - 17.8 - kSegments + kDeviceArrow + 2.7, lineTop(0) + g_deviceShift + 1.6, kSegments - 2.0 * (kDeviceArrow + 2.7) - 2.7, 17.4}; }
+// REBIND's sub-tabs, GUN 1 and GUN 2, under the main tabs; the frame they open into
+constexpr double kSubTop = kY + 131.6, kSubH = 16.8, kSubW = 84.0, kFrameBottom = kY + 343.6;
+Box subTab(int gun) { return Box{kX + 37.3 + gun * (kSubW + 3.6), kSubTop, kSubW, kSubH}; }
 // Under the device line: a line with the device's state, then on REBIND the slots, an action a line, closer together
 // than the page's other lines so that ten fit.
 constexpr double kViewLine = 20.3, kBindPitch = 18.3;
@@ -367,7 +398,7 @@ const char* const kVrHelp[kVrLines] = {"HOW WIDE THE SCREEN IS. HOLD THE TRIGGER
                                        "PUTS THE SCREEN STRAIGHT AHEAD OF YOU. OR HOLD THE THUMBSTICK IN FOR A SECOND"};
 bool vrSlider(int line) { return line == 0 || line == 1 || line == 3; }
 // A slot's table for a device (1 the controller, 2 the Wii Remote, 3 the VR controller), and a button's name.
-std::atomic<int>(*bindTable(int device))[2] { return device == 1 ? g_settings.padBind : device == 3 ? g_settings.vrBind : g_settings.wiiBind; }
+std::atomic<int>(*bindTable(int device, int gun))[2] { return device == 1 ? tc3PadOf(g_settings, gun) : device == 3 ? g_settings.vrBind : tc3WiiOf(g_settings, gun); }
 const char* buttonName(int device, int button) {
     if (button == 0) return "-";
     if (button == kTc3PadChord) return "BACK + START";
@@ -442,15 +473,16 @@ bool captureKey() {
     if (!g_captureArmed) { g_captureArmed = pressed == 0; return false; }
     if (!pressed) return false;
     const int value = (pressed == VK_DELETE || pressed == VK_BACK) ? 0 : pressed;
-    if (value) for (int i = 0; i < kTc3Binds; ++i) for (int j = 0; j < 2; ++j) if (g_settings.bind[i][j].load() == value) g_settings.bind[i][j].store(0);
-    g_settings.bind[g_captureRow][g_captureSlot].store(value);
+    std::atomic<int>(*table)[2] = tc3KeysOf(g_settings, g_captureGun);
+    if (value) for (int i = 0; i < kTc3Binds; ++i) for (int j = 0; j < 2; ++j) if (table[i][j].load() == value) table[i][j].store(0);
+    table[g_captureRow][g_captureSlot].store(value);
     g_captureRow = -1;
     return true;
 }
 // The same for a controller's or a Wii Remote's slot: the first of its buttons pressed after all were let go (the
 // lowest, when two go down in the same field). `empty`: the waiting slot was shot again, which empties it.
 bool captureButton(bool empty) {
-    std::atomic<int>(*table)[2] = bindTable(g_captureDevice);
+    std::atomic<int>(*table)[2] = bindTable(g_captureDevice, g_captureGun);
     if (empty) { table[g_captureRow][g_captureSlot].store(0); g_captureRow = -1; return true; }
     const int held = deviceButtons(g_captureDevice);
     if (!g_captureArmed) { g_captureArmed = held == 0; return false; }
@@ -543,26 +575,31 @@ Box playerArrow(int player, int side) { return Box{kX + kW - 17.8 - (side ? kArr
 Box playerValue(int player) { return Box{kX + kW - 17.8 - kPicker + kArrow + 2.7, rowTop(player) + 3.6, kPicker - 2.0 * (kArrow + 2.7), 22.0}; }
 Box swapBox() { return Box{kX + kW - 17.8 - kPicker, rowTop(2) + 5.0, 122.0, 22.0}; }
 Box applyBox() { return Box{kX + kW - 17.8 - kPicker + 124.7, rowTop(2) + 5.0, kPicker - 124.7, 22.0}; }
-// The devices a seat can have: 0 mouse and keyboard, 1 controller, 2 Wii Remote (remote 1), 3 and 4 a mouse by
-// itself, 5 Wii Remote 2 (2026-12-05, GitHub issue 12).
-constexpr int kSeatDevices = 6;
-bool isMouse(int device) { return device == 3 || device == 4; }
+// The devices a seat can have: 0 mouse and keyboard, 1 controller, 2 Wii Remote (remote 1), 5 Wii Remote 2
+// (2026-12-05, GitHub issue 12), and from kTc3MouseFirst each mouse-like device by itself, by its own name
+// (2026-12-06, GitHub issue 7: before, MOUSE 1 and MOUSE 2, the first two heard from).
+constexpr int kSeatDevices = kTc3SeatDevices;
+bool isMouse(int device) { return device >= kTc3MouseFirst && device < kTc3SeatDevices; }
+Tc3MouseName g_mice[kTc3Mice]; int g_miceCount = 0;           // as the gun code has them, taken each time the menu is drawn
 const char* seatName(int player, int choice) {
-    static const char* const kNames[kSeatDevices] = {"MOUSE AND KEYBOARD", "CONTROLLER", "WII REMOTE", "MOUSE 1", "MOUSE 2", "WII REMOTE 2"};
-    return choice < 0 ? (player ? "NONE" : "LAST USED") : kNames[choice % kSeatDevices];
+    static const char* const kNames[6] = {"MOUSE AND KEYBOARD", "CONTROLLER", "WII REMOTE", "", "", "WII REMOTE 2"};
+    if (choice < 0) return player ? "NONE" : "LAST USED";
+    if (isMouse(choice)) return choice - kTc3MouseFirst < g_miceCount ? g_mice[choice - kTc3MouseFirst].name : "MOUSE";
+    return choice < 6 ? kNames[choice] : "?";
 }
 // Makes a pair of choices possible: a device that went away is dropped, with a second player the first has a device
 // of their own, and a mouse by itself is not beside "the mouse and keyboard" (that player gets the other mouse).
 void settle(int& one, int& two, const bool have[kSeatDevices]) {
+    // a mouse by itself and the mouse and keyboard cannot sit together: Windows's one pointer is every mouse's
+    const auto clash = [](int a, int b) { return (isMouse(a) && b == 0) || (isMouse(b) && a == 0); };
     if (two >= 0 && !have[two]) two = -1;
-    if (two < 0) { if (one >= 0 && (!have[one] || isMouse(one))) one = -1; return; }   // a mouse by itself: only beside another player
-    if (one < 0 || !have[one] || one == two) {
-        one = isMouse(two) ? 7 - two : -1;                   // beside a mouse by itself: the other mouse
-        for (const int d : {0, 1, 2, 5}) if (one < 0 && have[d] && d != two) one = d;
+    if (two < 0) { if (one >= 0 && !have[one]) one = -1; return; }   // (a mouse by itself may play alone: a gun)
+    if (one < 0 || !have[one] || one == two || clash(one, two)) {
+        one = -1;
+        for (int d = kTc3MouseFirst; d < kSeatDevices && one < 0 && isMouse(two); ++d) if (have[d] && d != two) one = d;   // beside a mouse: another mouse
+        for (const int d : {0, 1, 2, 5}) if (one < 0 && have[d] && d != two && !clash(d, two)) one = d;
         if (one < 0) two = -1;                               // nothing left for the first player: nobody joins
     }
-    if (isMouse(two) && one == 0) one = 7 - two;
-    if (isMouse(one) && two == 0) two = 7 - one;
 }
 void seatSettle(const bool have[kSeatDevices]) { settle(g_seatWant[0], g_seatWant[1], have); }
 // The choices a player's arrows step through, given what is connected and what the other has chosen: those that
@@ -797,7 +834,7 @@ bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>&
         for (int i = 0; i < kTc3Remotes; ++i) {
             const bool have = tc3WiimoteRead(remotes[i], i);
             haveAny = haveAny || have;
-            const bool b = have && tc3GunconWiiTrigger(remotes[i].buttons);
+            const bool b = have && tc3GunconWiiTrigger(remotes[i].buttons, i);
             if (b && !g_calB[i] && shooter < 0 && (g_calRemote < 0 || g_calRemote == i)) shooter = i;
             g_calB[i] = b;
         }
@@ -839,9 +876,11 @@ bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>&
     // player changes one; then they wait for APPLY.
     int seatLive[2] = {-1, -1};
     tc3SeatsGet(seatLive[0], seatLive[1]);
-    const bool twoMice = tc3GunconTwoMice();
+    g_miceCount = tc3GunconMice(g_mice, kTc3Mice);
     Tc3Wiimote remoteNow{};
-    const bool seatHave[kSeatDevices] = {true, tc3GunconPadConnected(), tc3WiimoteRead(remoteNow, 0), twoMice, twoMice, tc3WiimoteRead(remoteNow, 1)};
+    bool seatHave[kSeatDevices] = {true, tc3GunconPadConnected(), tc3WiimoteRead(remoteNow, 0), false, false, tc3WiimoteRead(remoteNow, 1)};
+    for (int k = 0; k < g_miceCount; ++k) seatHave[kTc3MouseFirst + k] = true;
+    const bool anyMouse = g_miceCount > 0;
     if (!g_seatEdited || g_page != kPlayersPage) { g_seatWant[0] = seatLive[0]; g_seatWant[1] = seatLive[1]; g_seatEdited = false; }
     seatSettle(seatHave);
     if (g_seatWant[0] == seatLive[0] && g_seatWant[1] == seatLive[1]) g_seatEdited = false;
@@ -854,6 +893,9 @@ bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>&
     { bool listed = false; for (int k = 0; k < tabCount; ++k) listed = listed || tabs[k] == g_page; if (!listed) g_page = vrMode ? kVrPage : 0; }
     if (vrMode && g_captureRow < 0) g_device = 3;                // in a headset only the VR controllers play
     g_viewShift = vrMode && g_page == kRebindPage ? -22.6 : 0.0;
+    const bool subTabs = g_page == kRebindPage && !vrMode;
+    g_deviceShift = subTabs ? 13.6 : 0.0;
+    if (subTabs) g_viewShift = -5.9;
     if (g_page != kVrPage || !vrMode) { if (g_slider >= 0) tc3VrHold(false, 0, 0); g_slider = -1; }
     int hoverRow = -1;
     // DISPLAY in a headset: without WINDOW MODE and V-SYNC, which mean nothing there (the desktop window is only a
@@ -861,6 +903,7 @@ bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>&
     // 2026-12-05: the blended picture of the first VR tests, as an option)
     static Row displayVr[5] = {g_display[1], g_display[2], g_display[4], g_display[5], g_display[5]};
     const int vrRows = g_pages[0].count - 2;                     // without WINDOW MODE and V-SYNC
+    displayVr[1].names = kAspectsVr;                             // the screen's own shape here, so 4:3 / 16:9
     displayVr[vrRows] = Row{"SMOOTH MOTION", &g_settings.vrSmooth, 2, kOnOff, kOnFirst};
     Page vrDisplay{g_pages[0].name, displayVr, vrRows + 1};
     Page& page = vrMode && g_page == 0 ? vrDisplay : g_pages[g_page];
@@ -903,10 +946,15 @@ bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>&
                     g_device = list[(at + (side ? 1 : n - 1)) % n];
                     hit = true;
                 }
+        if (subTabs)
+            for (int gun = 0; gun < 2 && !hit; ++gun)
+                if (inside(subTab(gun), px, py)) { g_rebindGun = gun; hit = true; }
         if (binds)
             for (int i = 0; i < bindCount && !hit; ++i)
                 for (int j = 0; j < 2 && !hit; ++j)
-                    if (inside(bindSlot(i, j), px, py)) { g_captureRow = i; g_captureSlot = j; g_captureDevice = g_device; g_captureArmed = false; hit = true; }
+                    if (inside(bindSlot(i, j), px, py)) {
+                        g_captureRow = i; g_captureSlot = j; g_captureDevice = g_device; g_captureGun = vrMode ? 0 : g_rebindGun; g_captureArmed = false; hit = true;
+                    }
         if (padLines && !hit) {
             for (int i = 0; i < kPadLines && !hit; ++i)
                 for (int j = 0; j < g_gamepad[i].count && !hit; ++j)
@@ -1066,8 +1114,8 @@ bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>&
     // the CONTROLS page: the device line (not in a headset: only the VR controllers play there)
     if (controls && !vrMode) {
         static const char* const kDevices[4] = {"MOUSE AND KEYBOARD", "CONTROLLER", "WII REMOTE", "VR CONTROLLER"};
-        const double cy = lineTop(0) + 10.3;
-        rect(d, Box{kX + 37.3, lineTop(0) + 20.8, kW - 55.1, 0.5}, kPaper, 0.30);
+        const double cy = lineTop(0) + g_deviceShift + 10.3;
+        rect(d, Box{kX + 37.3 + (subTabs ? 3.0 : 0.0), lineTop(0) + g_deviceShift + 20.8, kW - 55.1 - (subTabs ? 6.0 : 0.0), 0.5}, kPaper, 0.30);
         text(d, 2, kNumbers[0], kX + 40.0, cy, 10.4, kAccent);
         text(d, 1, "DEVICE", kX + 66.7, cy, 16.0, kPaper);
         for (int side = 0; side < 2; ++side) {
@@ -1080,11 +1128,25 @@ bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>&
         // whose it is: a player's own device, or with one player on "last used" the device in use
         const auto kind = [](int device) { return device == 5 ? 2 : device >= 3 ? 0 : device; };   // a mouse by itself is on the mouse and keyboard's lines, remote 2 on the remote's
         const int holder = kind(seatLive[1]) == g_device ? 1 : (kind(seatLive[0]) == g_device || (seatLive[0] < 0 && !twoPlayers && tc3GunconSource() == g_device)) ? 0 : -1;
-        if (holder >= 0) rect(d, Box{value.x + 7.0, cy - 3.2, 6.4, 6.4}, gunColour(holder));
-        text(d, 1, kDevices[g_device], value.x + value.w * 0.5 + (holder >= 0 ? 4.0 : 0.0), cy, 12.5, kPaper, 0);
+        const int square = subTabs ? g_rebindGun : holder;           // on REBIND: whose buttons these are
+        if (square >= 0) rect(d, Box{value.x + 7.0, cy - 3.2, 6.4, 6.4}, gunColour(square));
+        text(d, 1, kDevices[g_device], value.x + value.w * 0.5 + (square >= 0 ? 4.0 : 0.0), cy, 12.5, kPaper, 0);
     }
-    // CONTROLS and REBIND: the line under the device, its state
-    if (controls) {
+    // REBIND's sub-tabs and the frame they open into (2026-12-06, GitHub issue 14, the user's design)
+    if (subTabs) {
+        const double fx = kX + 37.3, fw = kW - 55.1, ftop = kSubTop + kSubH;
+        outline(d, Box{fx, ftop, fw, kFrameBottom - ftop}, 0.9, kPaper, 0.55);
+        for (int gun = 0; gun < 2; ++gun) {
+            const Box t = subTab(gun);
+            const bool on = gun == g_rebindGun;
+            if (on) { rect(d, Box{t.x, t.y, t.w, t.h + 1.0}, kInk); outline(d, Box{t.x, t.y, t.w, t.h + 1.0}, 0.9, kPaper, 1.0); rect(d, Box{t.x + 0.9, ftop - 0.5, t.w - 1.8, 1.6}, kInk); }
+            else outline(d, Box{t.x, t.y + 2.6, t.w, t.h - 2.6}, 0.9, kPaper, 0.25);
+            rect(d, Box{t.x + 9.8, t.y + t.h * 0.5 + (on ? 0.0 : 1.3) - 2.7, 5.4, 5.4}, gunColour(gun));
+            text(d, 1, kTwoGuns ? (gun ? "GUN 2" : "GUN 1") : (gun ? "PLAYER 2" : "PLAYER 1"), t.x + 19.6, t.y + t.h * 0.5 + (on ? 0.0 : 1.3), on ? 13.0 : 11.6, on ? kPaper : kDim);
+        }
+    }
+    // CONTROLS and REBIND: the line under the device, its state (not with REBIND's sub-tabs: the bindings are there)
+    if (controls && !subTabs) {
         const double cy = viewTop() + 9.4;
         rect(d, Box{kX + 37.3, viewTop() + kViewLine - 1.6, kW - 55.1, 0.5}, kPaper, 0.30);
         const int state = std::clamp(tc3WiimoteStatus(), 0, 5), via = tc3WiimoteVia();
@@ -1141,9 +1203,10 @@ bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>&
                     text(d, 1, j ? "-" : "F1", b.x + b.w * 0.5, cy, 11.5, kDim, 0);
                     continue;
                 }
-                const bool waiting = g_captureRow == i && g_captureSlot == j && g_captureDevice == g_device;
+                const int gun = vrMode ? 0 : g_rebindGun;
+                const bool waiting = g_captureRow == i && g_captureSlot == j && g_captureDevice == g_device && g_captureGun == gun;
                 if (waiting) rect(d, b, kAccent); else outline(d, b, 0.9, kPaper, 0.55);
-                const int value = keys ? g_settings.bind[i][j].load() : bindTable(g_device)[i][j].load();
+                const int value = keys ? tc3KeysOf(g_settings, gun)[i][j].load() : bindTable(g_device, gun)[i][j].load();
                 text(d, 1, waiting ? (keys ? "PRESS A KEY" : "PRESS A BUTTON") : keys ? keyName(value) : buttonName(g_device, value), b.x + b.w * 0.5, cy, 11.5,
                      waiting ? kInk : value ? kPaper : kDim, 0);
             }
@@ -1225,10 +1288,40 @@ bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>&
         }
         const Box swap = swapBox(), apply = applyBox();
         const double cy = swap.y + swap.h * 0.5;
+        // a saved seat whose device is not here now (the saved mouse by itself is not heard from)
+        const auto savedMissing = [&](int coded, int key) {
+            const int dev = coded - 1;
+            if (dev < 0) return false;
+            if (isMouse(dev)) { for (int k = 0; k < g_miceCount; ++k) if (g_mice[k].key == key) return false; return true; }
+            return dev < kSeatDevices && !seatHave[dev];
+        };
+        const bool missingTwo = !edited && !two && savedMissing(g_settings.seatTwo.load(), g_settings.seatTwoKey.load());
+        const bool saved = !edited && g_settings.seatOne.load() > 0 && g_seatWant[0] == g_settings.seatOne.load() - 1;
         text(d, 2, edited ? "CHANGES NOT APPLIED YET"
-                   : kTwoGuns ? (two ? "GUN 2: CHOOSE NONE TO PUT IT DOWN" : twoMice ? "GUN 2: PRESS ITS START, OR CHOOSE MOUSE 2" : "GUN 2: PRESS START ON IT TO ADD IT")
-                   : two ? "PLAYER 2: CHOOSE NONE TO LEAVE" : twoMice ? "PLAYER 2: PRESS START, OR CHOOSE MOUSE 2" : "PLAYER 2: PRESS START TO JOIN",
-             kX + 40.0, cy, 10.4, edited ? kAccent : gunColour(1));
+                   : missingTwo ? (kTwoGuns ? "GUN 2 NOT CONNECTED" : "PLAYER 2'S DEVICE NOT CONNECTED")
+                   : saved && two ? "SAVED FOR EVERY START"
+                   : kTwoGuns ? (two ? "GUN 2: CHOOSE NONE TO PUT IT DOWN" : anyMouse ? "GUN 2: PRESS ITS START, OR CHOOSE IT" : "GUN 2: PRESS START ON IT TO ADD IT")
+                   : two ? "PLAYER 2: CHOOSE NONE TO LEAVE" : anyMouse ? "PLAYER 2: PRESS START, OR CHOOSE A DEVICE" : "PLAYER 2: PRESS START TO JOIN",
+             kX + 40.0, cy, 10.4, edited ? kAccent : missingTwo ? kRed : saved && two ? kAccent : gunColour(1));
+        // the mouse-like devices the game hears, each by its own name, and whose seat it is in (2026-12-06, issue 7)
+        if (g_miceCount > 0) {
+            const double top = rowTop(3) + 2.0;
+            rect(d, Box{kX + 37.3, top - 4.0, kW - 55.1, 0.5}, kPaper, 0.30);
+            text(d, 2, "MOUSE-LIKE DEVICES THIS GAME CAN SEE", kX + 40.0, top + 6.0, 8.6, kDim);
+            const int shown = std::min(g_miceCount, 4);
+            for (int k = 0; k < shown; ++k) {
+                const double ry = top + 20.0 + k * 13.6;
+                const int dev = kTc3MouseFirst + k;
+                const int seat = seatLive[0] == dev ? 0 : seatLive[1] == dev ? 1 : -1;
+                if (seat >= 0) rect(d, Box{kX + 41.0, ry - 3.2, 6.4, 6.4}, gunColour(seat));
+                text(d, 1, g_mice[k].name, kX + 53.0, ry, 13.0, kPaper);
+                text(d, 2, seat < 0 ? "NOT PLAYING" : kTwoGuns ? (seat ? "GUN 2" : "GUN 1") : (seat ? "PLAYER 2" : "PLAYER 1"), kX + kW - 17.8, ry, 9.6, seat < 0 ? kDim : kPaper, 1);
+            }
+            if (g_miceCount > shown) text(d, 2, "AND MORE", kX + 53.0, top + 20.0 + shown * 13.6, 8.6, kDim);
+            const double ny = top + 20.0 + (shown + (g_miceCount > shown ? 1 : 0)) * 13.6 + 2.0;
+            text(d, 2, missingTwo ? (kTwoGuns ? "GUN 1 PLAYS ALONE; GUN 2 TAKES ITS SEAT ONCE THE GAME CAN SEE IT" : "PLAYER 1 PLAYS ALONE; PLAYER 2 JOINS ONCE THE GAME CAN SEE THEIR DEVICE")
+                       : "APPLY SAVES THE CHOICE: EACH TAKES ITS SEAT AT EVERY START", kX + 40.0, ny, 8.6, kSteel);
+        }
         outline(d, swap, 0.9, kPaper, two ? 0.8 : 0.18);
         text(d, 1, "SWAP INPUTS", swap.x + swap.w * 0.5, cy, 16.0, two ? kPaper : kDim, 0);
         if (edited) rect(d, apply, kAccent); else outline(d, apply, 0.9, kPaper, 0.18);
@@ -1240,7 +1333,8 @@ bool tc3QuickMenuPacket(uint64_t dispfb, uint64_t display, std::vector<uint8_t>&
     const bool waitingButton = g_captureRow >= 0 && g_captureDevice != 0;
     text(d, 2, keys ? "SHOOT A SLOT, THEN PRESS A KEY" : waitingButton ? (g_captureDevice == 1 ? "PRESS A BUTTON ON THE CONTROLLER" : g_captureDevice == 3 ? "PRESS A BUTTON ON THE VR CONTROLLER" : "PRESS A BUTTON ON THE REMOTE")
                : binds ? "SHOOT A SLOT, THEN PRESS A BUTTON" : "SHOOT TO SELECT", kX + kW - 17.8, kY + kH - 37.0, 10.4, kSteel, 1);
-    text(d, 2, keys ? "DELETE EMPTIES IT  /  F1 CANCELS" : binds ? "SHOOT IT AGAIN: EMPTY  /  F1 CANCELS"
+    text(d, 2, keys ? (g_captureRow >= 0 ? "DELETE EMPTIES IT  /  F1 CANCELS" : "TWO PER ACTION  /  DELETE EMPTIES IT")
+               : binds ? (g_captureRow >= 0 ? "SHOOT IT AGAIN: EMPTY  /  F1 CANCELS" : "TWO PER ACTION  /  SHOOT AGAIN: EMPTY")
                : g_page == kPlayersPage ? "F1 CLOSE" : "F1 CLOSE  /  ALL CHANGES SAVED", kX + kW - 17.8, kY + kH - 23.0, 10.4, kSteel, 1);
     g_fade = 1.0;
     return hand(d, sharp, dispfb, display, out);
